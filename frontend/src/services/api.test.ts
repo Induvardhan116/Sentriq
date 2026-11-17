@@ -81,6 +81,32 @@ describe('Vercel Reverse Proxy Configuration: vercel.json', () => {
     );
   });
 
+  it('validates vercel.json configures SPA routing fallback while excluding /api', () => {
+    const vercelConfigPath = path.resolve(__dirname, '../../vercel.json');
+    const config = JSON.parse(fs.readFileSync(vercelConfigPath, 'utf-8'));
+
+    assert.ok(Array.isArray(config.rewrites), 'rewrites must be an array');
+    const spaRewrite = config.rewrites.find(
+      (r: { source: string; destination: string }) => r.destination === '/index.html'
+    );
+    assert.ok(spaRewrite, 'SPA fallback rewrite to /index.html must be configured');
+
+    const spaRegex = new RegExp(`^${spaRewrite.source}$`);
+
+    // Verify client routes route to SPA fallback
+    assert.ok(spaRegex.test('/login'), '/login must route to SPA');
+    assert.ok(spaRegex.test('/register'), '/register must route to SPA');
+    assert.ok(spaRegex.test('/overview'), '/overview must route to SPA');
+    assert.ok(spaRegex.test('/settings'), '/settings must route to SPA');
+    assert.ok(spaRegex.test('/projects/proj-123'), '/projects/* must route to SPA');
+
+    // Verify API routes are NEVER matched by the SPA fallback
+    assert.ok(!spaRegex.test('/api'), '/api must not match SPA fallback');
+    assert.ok(!spaRegex.test('/api/'), '/api/ must not match SPA fallback');
+    assert.ok(!spaRegex.test('/api/auth/login'), '/api/auth/login must not match SPA fallback');
+    assert.ok(!spaRegex.test('/api/system/health'), '/api/system/health must not match SPA fallback');
+  });
+
   it('validates vercel.json includes essential HTTP security headers', () => {
     const vercelConfigPath = path.resolve(__dirname, '../../vercel.json');
     const config = JSON.parse(fs.readFileSync(vercelConfigPath, 'utf-8'));

@@ -173,3 +173,159 @@ async def test_chained_redirect_ssrf_mitigation():
         # Zero requests dispatched to the private target
         for call in mock_httpx.get.call_args_list:
             assert "169.254.169.254" not in str(call)
+
+
+@pytest.mark.asyncio
+async def test_dns_rebinding_ssrf_mitigation():
+    """Verify that SSRFSafeNetworkBackend prevents TOCTOU DNS rebinding attacks.
+
+    Even if a malicious hostname passes initial URL validation by returning a public IP,
+    if it rebinds to a private/reserved/cloud-metadata IP at connection time,
+    the TCP socket creation is intercepted and aborted immediately.
+    """
+    import socket
+    import httpcore
+    from app.scanners.web.client import SSRFSafeNetworkBackend, SafeHttpClient
+
+    # 1. Direct unit verification of SSRFSafeNetworkBackend
+    backend = SSRFSafeNetworkBackend(allow_internal=False)
+
+    # Direct private IP literal
+    with pytest.raises(httpcore.ConnectError) as exc_info:
+        await backend.connect_tcp("127.0.0.1", 80)
+    assert "SSRF blocked" in str(exc_info.value)
+
+    # Direct metadata IP
+    with pytest.raises(httpcore.ConnectError) as exc_info:
+        await backend.connect_tcp("169.254.169.254", 80)
+    assert "SSRF blocked" in str(exc_info.value)
+
+    # 2. TOCTOU DNS Rebinding attack simulation
+    # Call 1 (validate_target_url): returns safe public IP (93.184.216.34)
+    # Call 2 (connect_tcp): rebinds to AWS/cloud metadata (169.254.169.254)
+    original_getaddrinfo = socket.getaddrinfo
+    lookup_count = 0
+
+    def mock_rebinding_dns(host, port, *args, **kwargs):
+        nonlocal lookup_count
+        lookup_count += 1
+        if host == "rebind.attacker.example":
+            if lookup_count == 1:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+            else:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port))]
+        return original_getaddrinfo(host, port, *args, **kwargs)
+
+    socket.getaddrinfo = mock_rebinding_dns
+    try:
+        client = SafeHttpClient(allow_internal=False)
+        response = await client.get("http://rebind.attacker.example")
+
+        assert response.status_code == 0
+        assert response.error is not None
+        assert "SSRF blocked" in response.error or "Connection failed" in response.error
+        assert lookup_count >= 2, "Both validation and connection DNS lookups must have executed"
+    finally:
+        socket.getaddrinfo = original_getaddrinfo
+
+
+@pytest.mark.asyncio
+async def test_ipv6_to_ipv4_connection_fallback():
+    """Verify that SSRFSafeNetworkBackend attempts IPv4 fallback when IPv6 is unreachable."""
+    from httpcore._backends.auto import AutoBackend
+    from app.scanners.web.client import SSRFSafeNetworkBackend
+    import socket
+
+    backend = SSRFSafeNetworkBackend(allow_internal=False)
+    original_getaddrinfo = socket.getaddrinfo
+    original_connect = AutoBackend.connect_tcp
+    attempts = []
+
+    async def mock_connect(self, host, port, *args, **kwargs):
+        attempts.append(host)
+        if host == "2606:2800:220:1:248:1893:25c8:1946":
+            raise OSError("Network is unreachable (IPv6 route missing)")
+        return "MOCK_CONNECTED_STREAM"
+
+    def mock_dual_stack_dns(host, port, *args, **kwargs):
+        if host == "dual.fallback.example":
+            return [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:2800:220:1:248:1893:25c8:1946", port, 0, 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+            ]
+        return original_getaddrinfo(host, port, *args, **kwargs)
+
+    socket.getaddrinfo = mock_dual_stack_dns
+    AutoBackend.connect_tcp = mock_connect
+    try:
+        stream = await backend.connect_tcp("dual.fallback.example", 80)
+        assert stream == "MOCK_CONNECTED_STREAM"
+        assert attempts == ["2606:2800:220:1:248:1893:25c8:1946", "93.184.216.34"]
+    finally:
+        socket.getaddrinfo = original_getaddrinfo
+        AutoBackend.connect_tcp = original_connect
+
+
+@pytest.mark.asyncio
+async def test_ipv4_to_ipv6_connection_fallback():
+    """Verify that SSRFSafeNetworkBackend attempts IPv6 fallback when IPv4 connection fails."""
+    from httpcore._backends.auto import AutoBackend
+    from app.scanners.web.client import SSRFSafeNetworkBackend
+    import socket
+
+    backend = SSRFSafeNetworkBackend(allow_internal=False)
+    original_getaddrinfo = socket.getaddrinfo
+    original_connect = AutoBackend.connect_tcp
+    attempts = []
+
+    async def mock_connect(self, host, port, *args, **kwargs):
+        attempts.append(host)
+        if host == "93.184.216.34":
+            raise OSError("Connection timed out on IPv4")
+        return "MOCK_CONNECTED_STREAM"
+
+    def mock_dual_stack_dns(host, port, *args, **kwargs):
+        if host == "dual.ipv4fail.example":
+            return [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:2800:220:1:248:1893:25c8:1946", port, 0, 0)),
+            ]
+        return original_getaddrinfo(host, port, *args, **kwargs)
+
+    socket.getaddrinfo = mock_dual_stack_dns
+    AutoBackend.connect_tcp = mock_connect
+    try:
+        stream = await backend.connect_tcp("dual.ipv4fail.example", 80)
+        assert stream == "MOCK_CONNECTED_STREAM"
+        assert attempts == ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"]
+    finally:
+        socket.getaddrinfo = original_getaddrinfo
+        AutoBackend.connect_tcp = original_connect
+
+
+@pytest.mark.asyncio
+async def test_fallback_aborts_if_any_ip_is_private():
+    """Dual stack must abort immediately without connecting if ANY address is private/reserved."""
+    from app.scanners.web.client import SSRFSafeNetworkBackend
+    import socket
+    import httpcore
+
+    backend = SSRFSafeNetworkBackend(allow_internal=False)
+    original_getaddrinfo = socket.getaddrinfo
+
+    def mock_poisoned_dns(host, port, *args, **kwargs):
+        if host == "poisoned.dual.example":
+            return [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", port, 0, 0)),
+            ]
+        return original_getaddrinfo(host, port, *args, **kwargs)
+
+    socket.getaddrinfo = mock_poisoned_dns
+    try:
+        with pytest.raises(httpcore.ConnectError) as exc_info:
+            await backend.connect_tcp("poisoned.dual.example", 80)
+        assert "SSRF blocked" in str(exc_info.value)
+        assert "::1" in str(exc_info.value)
+    finally:
+        socket.getaddrinfo = original_getaddrinfo

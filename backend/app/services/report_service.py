@@ -17,6 +17,35 @@ from app.models.user import User
 
 logger = logging.getLogger("sentriq.services.reports")
 
+CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+CSV_INVISIBLE_CHARS = "\u200b\u200c\u200d\ufeff"
+
+
+def sanitize_csv_cell(value: Any) -> Any:
+    """Sanitize untrusted cell values to prevent CSV formula injection (Formula Injection).
+
+    If the value is a string starting with formula triggers (=, +, -, @, \\t, \\r),
+    even after leading whitespace or invisible zero-width characters (U+200B, U+200C,
+    U+200D, U+FEFF), prepend a single quote (') so spreadsheet applications
+    (Excel, Calc, Google Sheets) treat the cell as literal text rather than an
+    executable expression.
+    """
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        return value
+    stripped_spaces_and_invisibles = value.lstrip(" " + CSV_INVISIBLE_CHARS)
+    stripped_all = value.lstrip().lstrip(CSV_INVISIBLE_CHARS)
+    if (
+        (
+            stripped_spaces_and_invisibles
+            and stripped_spaces_and_invisibles.startswith(CSV_FORMULA_PREFIXES)
+        )
+        or (stripped_all and stripped_all.startswith(("=", "+", "-", "@")))
+    ):
+        return f"'{value}"
+    return value
+
 
 class ReportService:
     @classmethod
@@ -204,16 +233,16 @@ class ReportService:
 
         for f in data["findings"]:
             writer.writerow([
-                f["id"],
-                f["source"],
-                f["asset_name"],
-                f["title"],
-                f["severity"].upper(),
-                f["category"],
-                f["risk_score"],
-                f["status"],
-                f["remediation"] or "N/A",
-                f["created_at"],
+                sanitize_csv_cell(f["id"]),
+                sanitize_csv_cell(f["source"]),
+                sanitize_csv_cell(f["asset_name"]),
+                sanitize_csv_cell(f["title"]),
+                sanitize_csv_cell(f["severity"].upper()),
+                sanitize_csv_cell(f["category"]),
+                sanitize_csv_cell(f["risk_score"]),
+                sanitize_csv_cell(f["status"]),
+                sanitize_csv_cell(f["remediation"] or "N/A"),
+                sanitize_csv_cell(f["created_at"]),
             ])
 
         return output.getvalue()

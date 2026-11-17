@@ -1,10 +1,107 @@
 import logging
+import socket
 from dataclasses import dataclass, field
-from typing import List, Tuple, Dict, Optional
+from typing import List, Tuple, Dict, Optional, Any
+import anyio
+import httpcore
+from httpcore._backends.auto import AutoBackend
 import httpx
 from app.config import get_settings
+from app.scanners.web.validator import is_private_or_reserved_ip, validate_target_url
 
 logger = logging.getLogger(__name__)
+
+
+class SSRFSafeNetworkBackend(AutoBackend):
+    """Network backend intercepting TCP socket creation to eliminate DNS rebinding (TOCTOU) SSRF.
+
+    Resolves destination hostnames at the moment of connection establishment, enforces
+    strict private/reserved IP filtering on all resolved addresses, and pins the connection
+    to the verified safe IP.
+    """
+
+    def __init__(self, allow_internal: bool = False):
+        super().__init__()
+        self.allow_internal = allow_internal
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: Optional[float] = None,
+        local_address: Optional[str] = None,
+        socket_options: Optional[Any] = None,
+    ) -> Any:
+        if not self.allow_internal:
+            # 1. Check direct IP address literals
+            if is_private_or_reserved_ip(host):
+                raise httpcore.ConnectError(
+                    f"SSRF blocked: Connection to private/reserved IP '{host}' is prohibited."
+                )
+
+            # 2. Connection-time DNS resolution and validation
+            try:
+                addr_info = await anyio.to_thread.run_sync(
+                    socket.getaddrinfo, host, port, socket.AF_UNSPEC, socket.SOCK_STREAM
+                )
+            except socket.gaierror as exc:
+                raise httpcore.ConnectError(
+                    f"SSRF blocked: DNS resolution failed for '{host}': {exc}"
+                ) from exc
+
+            # Verify every resolved address to prevent dual-stack / multi-A record rebinding
+            safe_ips: List[str] = []
+            for item in addr_info:
+                ip_addr = item[4][0]
+                if is_private_or_reserved_ip(ip_addr):
+                    raise httpcore.ConnectError(
+                        f"SSRF blocked: Host '{host}' resolves to private/reserved IP '{ip_addr}'."
+                    )
+                if ip_addr not in safe_ips:
+                    safe_ips.append(ip_addr)
+
+            if not safe_ips:
+                raise httpcore.ConnectError(
+                    f"SSRF blocked: No valid IP addresses resolved for '{host}'."
+                )
+
+            # Try verified safe IPs in order (e.g. IPv6 with IPv4 fallback)
+            last_err: Optional[Exception] = None
+            for safe_ip in safe_ips:
+                try:
+                    return await super().connect_tcp(
+                        safe_ip,
+                        port,
+                        timeout=timeout,
+                        local_address=local_address,
+                        socket_options=socket_options,
+                    )
+                except (httpcore.ConnectError, httpcore.ConnectTimeout, OSError) as exc:
+                    last_err = exc
+                    continue
+
+            if isinstance(last_err, httpcore.ConnectError):
+                raise last_err
+            raise httpcore.ConnectError(
+                f"Failed to connect to any safe IP for '{host}': {last_err}"
+            ) from last_err
+
+        return await super().connect_tcp(
+            host,
+            port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+
+class SSRFSafeTransport(httpx.AsyncHTTPTransport):
+    """Async HTTP transport enforcing SSRF-safe connection-time IP pinning."""
+
+    def __init__(self, allow_internal: bool = False, **kwargs):
+        super().__init__(**kwargs)
+        self._pool._network_backend = SSRFSafeNetworkBackend(allow_internal=allow_internal)
+
 
 
 @dataclass
@@ -54,8 +151,12 @@ class SafeHttpClient:
         if headers:
             req_headers.update(headers)
 
-        transport = httpx.AsyncHTTPTransport(retries=1)
         limits = httpx.Limits(max_keepalive_connections=5, max_connections=10)
+        transport = SSRFSafeTransport(
+            allow_internal=self.allow_internal,
+            retries=1,
+            limits=limits,
+        )
 
         redirect_history: List[str] = []
 
@@ -168,9 +269,14 @@ class SafeHttpClient:
                 error=f"Request blocked by SSRF protection: {reason or 'Prohibited target'}",
             )
 
+        transport = SSRFSafeTransport(
+            allow_internal=self.allow_internal,
+            retries=0,
+        )
         try:
             async with httpx.AsyncClient(
                 timeout=self.timeout,
+                transport=transport,
                 verify=False,
                 follow_redirects=False,
             ) as client:

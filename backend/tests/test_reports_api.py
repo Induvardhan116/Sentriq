@@ -209,3 +209,115 @@ async def test_report_tenant_isolation(async_client: AsyncClient):
     assert csv_a.status_code == 200
     assert "Confidential Project B" not in csv_a.text
     assert "Tenant B Secret Exposure" not in csv_a.text
+
+
+@pytest.mark.asyncio
+async def test_export_csv_formula_injection_sanitization(async_client: AsyncClient):
+    """CSV export must neutralize all formula injection triggers (=, +, -, @, \\t, \\r)."""
+    from app.services.report_service import sanitize_csv_cell, CSV_FORMULA_PREFIXES
+
+    # 1. Direct unit verification of sanitize_csv_cell
+    for prefix in CSV_FORMULA_PREFIXES:
+        payload = f"{prefix}cmd|'/C calc'!A0"
+        sanitized = sanitize_csv_cell(payload)
+        assert sanitized.startswith("'"), f"Failed to sanitize prefix {repr(prefix)}"
+        # Also test leading whitespace before trigger
+        ws_payload = f"  {prefix}SUM(1,2)"
+        ws_sanitized = sanitize_csv_cell(ws_payload)
+        assert ws_sanitized.startswith("'"), f"Failed to sanitize whitespace + prefix {repr(prefix)}"
+
+    # Invisible zero-width characters (U+200B, U+200C, U+200D, U+FEFF) before formula triggers
+    for inv in ["\u200b", "\u200c", "\u200d", "\ufeff"]:
+        for prefix in ["=", "+", "-", "@"]:
+            inv_payload = f"{inv}{prefix}calc"
+            assert sanitize_csv_cell(inv_payload).startswith("'"), f"Failed invisible prefix {repr(inv)} + {prefix}"
+            ws_inv_payload = f"  {inv}  {prefix}calc"
+            assert sanitize_csv_cell(ws_inv_payload).startswith("'"), f"Failed ws + invisible {repr(inv)} + {prefix}"
+
+    # Legitimate values should remain untouched
+    assert sanitize_csv_cell("Legitimate Project Name") == "Legitimate Project Name"
+    assert sanitize_csv_cell(42) == 42
+    assert sanitize_csv_cell(None) == ""
+    assert sanitize_csv_cell("\u200bLegitimate Safe Value") == "\u200bLegitimate Safe Value"
+
+    # 2. Integration / API test with injected database records
+    tenant = await create_test_tenant("formula_test@sentriq.io")
+    async with AsyncSessionLocal() as session:
+        proj = Project(
+            id=str(uuid.uuid4()),
+            owner_id=tenant["id"],
+            name="=HYPERLINK(\"http://evil.com\",\"Click\")",
+            target_url="https://portal.sentriq.io",
+            authorization_confirmed=True,
+        )
+        session.add(proj)
+        await session.flush()
+
+        scan = Scan(
+            id=str(uuid.uuid4()),
+            project_id=proj.id,
+            target_url=proj.target_url,
+            overall_score=75,
+            status="completed",
+        )
+        session.add(scan)
+        await session.flush()
+
+        # Findings with formula prefixes in title, category, remediation, etc.
+        f1 = Finding(
+            id=str(uuid.uuid4()),
+            scan_id=scan.id,
+            title="+cmd|' /C calc'!A0",
+            description="Formula injection in title",
+            severity="high",
+            category="@DDE_Formula",
+            risk_score=80,
+            status="open",
+            remediation="-2+5+cmd|' /C notepad'!A0",
+        )
+        f2 = Finding(
+            id=str(uuid.uuid4()),
+            scan_id=scan.id,
+            title="\t=1+1",
+            description="Tab prefix formula",
+            severity="medium",
+            category="Headers",
+            risk_score=50,
+            status="open",
+            remediation="Standard safe remediation",
+        )
+        f3 = Finding(
+            id=str(uuid.uuid4()),
+            scan_id=scan.id,
+            title="\u200b=1+1",
+            description="Zero-width space formula injection",
+            severity="low",
+            category="\u200c@InvisCategory",
+            risk_score=30,
+            status="open",
+            remediation="\ufeff-cmd|' /C calc'!A0",
+        )
+        session.add_all([f1, f2, f3])
+        await session.commit()
+
+    csv_res = await async_client.get(
+        "/api/reports/export/csv",
+        cookies=tenant["cookies"],
+    )
+    assert csv_res.status_code == 200
+    csv_text = csv_res.text
+
+    # Verify formula prefixes are prepended with single-quote (')
+    assert "'=HYPERLINK" in csv_text
+    assert "'+cmd|' /C calc'!A0" in csv_text
+    assert "'@DDE_Formula" in csv_text
+    assert "'-2+5+cmd" in csv_text
+    assert "'\t=1+1" in csv_text
+
+    # Verify zero-width character formula injections are neutralized
+    assert "'\u200b=1+1" in csv_text
+    assert "'\u200c@InvisCategory" in csv_text
+    assert "'\ufeff-cmd" in csv_text
+
+    # Verify standard safe text is not mangled
+    assert "Standard safe remediation" in csv_text

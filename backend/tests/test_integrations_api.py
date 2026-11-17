@@ -166,3 +166,181 @@ async def test_siem_event_generation_cef(async_client: AsyncClient):
     assert "CEF:0|Sentriq|ASPM|1.0|" in first_event["cef_string"]
     assert "severity" in first_event
     assert "timestamp" in first_event
+
+
+@pytest.mark.asyncio
+async def test_webhook_dispatch_ssrf_and_dns_rebinding(async_client: AsyncClient):
+    """Test webhook dispatch SSRF enforcement against localhost, metadata IPs, redirects, and DNS rebinding."""
+    from app.models.integration import WebhookEndpoint
+    from unittest.mock import AsyncMock, patch, MagicMock
+    import socket
+    import httpx
+
+    tenant = await create_test_tenant("webhook_tester@sentriq.io")
+
+    # 1. Localhost and private IPs are blocked at pre-validation
+    async with AsyncSessionLocal() as session:
+        wh_local = WebhookEndpoint(
+            id=str(uuid.uuid4()),
+            user_id=tenant["id"],
+            name="Localhost Webhook",
+            target_url="http://127.0.0.1:8080/hook",
+            secret_token="whsec_1234567890123456",
+            event_types="scan.completed",
+            is_active=True,
+        )
+        wh_meta = WebhookEndpoint(
+            id=str(uuid.uuid4()),
+            user_id=tenant["id"],
+            name="Metadata Webhook",
+            target_url="http://169.254.169.254/latest/meta-data/",
+            secret_token="whsec_1234567890123456",
+            event_types="scan.completed",
+            is_active=True,
+        )
+        wh_priv = WebhookEndpoint(
+            id=str(uuid.uuid4()),
+            user_id=tenant["id"],
+            name="Private Network Webhook",
+            target_url="http://10.0.0.1/hook",
+            secret_token="whsec_1234567890123456",
+            event_types="scan.completed",
+            is_active=True,
+        )
+        session.add_all([wh_local, wh_meta, wh_priv])
+        await session.commit()
+
+    # Test Localhost
+    res_local = await async_client.post(
+        f"/api/integrations/webhooks/{wh_local.id}/test",
+        headers=tenant["headers"],
+        cookies=tenant["cookies"],
+    )
+    assert res_local.status_code == 200
+    data_local = res_local.json()
+    assert data_local["success"] is False
+    assert data_local["status_code"] == 400
+    assert "SSRF" in data_local["message"]
+
+    # Test Metadata IP
+    res_meta = await async_client.post(
+        f"/api/integrations/webhooks/{wh_meta.id}/test",
+        headers=tenant["headers"],
+        cookies=tenant["cookies"],
+    )
+    assert res_meta.status_code == 200
+    data_meta = res_meta.json()
+    assert data_meta["success"] is False
+    assert data_meta["status_code"] == 400
+    assert "SSRF" in data_meta["message"]
+
+    # Test Private Network IP
+    res_priv = await async_client.post(
+        f"/api/integrations/webhooks/{wh_priv.id}/test",
+        headers=tenant["headers"],
+        cookies=tenant["cookies"],
+    )
+    assert res_priv.status_code == 200
+    data_priv = res_priv.json()
+    assert data_priv["success"] is False
+    assert data_priv["status_code"] == 400
+
+    # 2. DNS Rebinding: passes pre-validation, rebinds to 127.0.0.1 at socket connect
+    async with AsyncSessionLocal() as session:
+        wh_rebind = WebhookEndpoint(
+            id=str(uuid.uuid4()),
+            user_id=tenant["id"],
+            name="DNS Rebind Webhook",
+            target_url="https://rebind.wh.example/hook",
+            secret_token="whsec_1234567890123456",
+            event_types="scan.completed",
+            is_active=True,
+        )
+        session.add(wh_rebind)
+        await session.commit()
+
+    orig_dns = socket.getaddrinfo
+    count = 0
+
+    def mock_rebind_dns(host, port, *args, **kwargs):
+        nonlocal count
+        count += 1
+        if host == "rebind.wh.example":
+            if count == 1:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+            else:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+        return orig_dns(host, port, *args, **kwargs)
+
+    socket.getaddrinfo = mock_rebind_dns
+    try:
+        res_rebind = await async_client.post(
+            f"/api/integrations/webhooks/{wh_rebind.id}/test",
+            headers=tenant["headers"],
+            cookies=tenant["cookies"],
+        )
+        assert res_rebind.status_code == 200
+        data_rebind = res_rebind.json()
+        assert data_rebind["success"] is False
+        assert data_rebind["status_code"] == 502
+        assert "SSRF blocked" in data_rebind["message"]
+    finally:
+        socket.getaddrinfo = orig_dns
+
+    # 3. Legitimate Public Webhook Delivery (mocked 200 OK)
+    async with AsyncSessionLocal() as session:
+        wh_valid = WebhookEndpoint(
+            id=str(uuid.uuid4()),
+            user_id=tenant["id"],
+            name="Production Slack Webhook",
+            target_url="https://hooks.slack.com/services/valid/endpoint",
+            secret_token="whsec_1234567890123456",
+            event_types="scan.completed",
+            is_active=True,
+        )
+        session.add(wh_valid)
+        await session.commit()
+
+    with patch("app.scanners.web.client.SSRFSafeTransport.handle_async_request") as mock_handle:
+        mock_handle.return_value = httpx.Response(200, json={"ok": True})
+        res_valid = await async_client.post(
+            f"/api/integrations/webhooks/{wh_valid.id}/test",
+            headers=tenant["headers"],
+            cookies=tenant["cookies"],
+        )
+        assert res_valid.status_code == 200
+        data_valid = res_valid.json()
+        assert data_valid["success"] is True
+        assert data_valid["status_code"] == 200
+        assert "Delivered with HTTP 200" in data_valid["message"]
+
+    # 4. Redirect SSRF Protection: public webhook redirects to private metadata IP
+    async with AsyncSessionLocal() as session:
+        wh_redir = WebhookEndpoint(
+            id=str(uuid.uuid4()),
+            user_id=tenant["id"],
+            name="Redirecting Webhook",
+            target_url="https://public.webhook.example/hook",
+            secret_token="whsec_1234567890123456",
+            event_types="scan.completed",
+            is_active=True,
+        )
+        session.add(wh_redir)
+        await session.commit()
+
+    with patch("app.scanners.web.client.SSRFSafeTransport.handle_async_request") as mock_handle:
+        # Return HTTP 302 redirecting to private cloud metadata
+        mock_handle.return_value = httpx.Response(
+            302,
+            headers={"Location": "http://169.254.169.254/latest/meta-data/"},
+        )
+        res_redir = await async_client.post(
+            f"/api/integrations/webhooks/{wh_redir.id}/test",
+            headers=tenant["headers"],
+            cookies=tenant["cookies"],
+        )
+        assert res_redir.status_code == 200
+        data_redir = res_redir.json()
+        assert data_redir["success"] is False
+        assert data_redir["status_code"] == 502
+        assert "Redirect blocked by SSRF" in data_redir["message"]

@@ -10,6 +10,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 import httpx
+import httpcore
 
 from app.models.integration import WebhookEndpoint, ScanSchedule
 from app.models.user import User
@@ -25,6 +26,7 @@ from app.schemas.integration import (
     SiemLogItem,
 )
 from app.scanners.web.validator import validate_target_url
+from app.scanners.web.client import SSRFSafeTransport
 
 logger = logging.getLogger("sentriq.services.integrations")
 
@@ -165,16 +167,62 @@ class IntegrationService:
             "X-Sentriq-Event": "test.ping",
         }
 
+        # SSRF Pre-validation on destination URL
+        is_valid, err_reason, norm_url = validate_target_url(ep.target_url, allow_internal=False)
+        if not is_valid or not norm_url:
+            ep.last_dispatched_at = datetime.now(timezone.utc)
+            ep.last_status_code = 400
+            await db.commit()
+            return WebhookTestResult(
+                success=False,
+                status_code=400,
+                message=f"Webhook target blocked by SSRF protection: {err_reason or 'Prohibited destination'}",
+                delivered_payload=test_payload,
+            )
+
         success = False
         status_code = None
         message = ""
 
+        transport = SSRFSafeTransport(allow_internal=False)
+        current_url = norm_url
+        redirect_count = 0
+        max_redirects = 3
+
         try:
-            async with httpx.AsyncClient(timeout=4.0) as client:
-                res = await client.post(ep.target_url, content=body_bytes, headers=headers)
-                status_code = res.status_code
-                success = res.is_success
-                message = f"Delivered with HTTP {status_code}"
+            async with httpx.AsyncClient(
+                transport=transport,
+                verify=True,
+                follow_redirects=False,
+                timeout=4.0,
+            ) as client:
+                while True:
+                    res = await client.post(current_url, content=body_bytes, headers=headers)
+                    if res.is_redirect and redirect_count < max_redirects:
+                        location = res.headers.get("Location")
+                        if not location:
+                            break
+                        candidate_url = str(res.url.join(location))
+                        is_valid_redir, reason_redir, norm_candidate = validate_target_url(
+                            candidate_url, allow_internal=False
+                        )
+                        if not is_valid_redir or not norm_candidate:
+                            raise httpcore.ConnectError(
+                                f"Redirect blocked by SSRF protection: {reason_redir or 'Prohibited destination'}"
+                            )
+                        current_url = norm_candidate
+                        redirect_count += 1
+                        if res.status_code in (301, 302, 303):
+                            res = await client.get(current_url, headers={"User-Agent": headers["User-Agent"]})
+                            status_code = res.status_code
+                            success = res.is_success
+                            message = f"Delivered with HTTP {status_code}"
+                            break
+                        continue
+                    status_code = res.status_code
+                    success = res.is_success
+                    message = f"Delivered with HTTP {status_code}"
+                    break
         except Exception as ex:
             logger.warning(f"Webhook test delivery failed to {ep.target_url}: {ex}")
             message = f"Delivery connection error: {str(ex)}"

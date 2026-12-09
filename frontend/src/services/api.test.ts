@@ -3,7 +3,18 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildApiUrl, authLogin, authRegister } from './api.ts';
+import {
+  buildApiUrl,
+  authLogin,
+  authRegister,
+  authGetMe,
+  createApiError,
+  triggerScan,
+  downloadAuthenticatedReport,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  LONG_REQUEST_TIMEOUT_MS,
+  AUTH_INIT_TIMEOUT_MS,
+} from './api.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -256,6 +267,190 @@ describe('Authentication API: HTTP 503 and Error Handling', () => {
       assert.equal(user.id, 'user-123');
       assert.equal(user.email, 'analyst@sentriq.io');
       assert.equal(user.csrf_token, 'csrf-secret-token-xyz');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+describe('Session Initialization API: authGetMe timeout and status handling', () => {
+  it('Preserves status 401 on missing or invalid session cookie', async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () => {
+        return {
+          ok: false,
+          status: 401,
+          statusText: 'Unauthorized',
+          json: async () => ({ detail: 'Authentication required. No valid session cookie found.' }),
+        } as Response;
+      }) as typeof fetch;
+
+      await assert.rejects(
+        async () => {
+          await authGetMe();
+        },
+        (err: unknown) => {
+          const e = err as { name?: string; status?: number; message?: string };
+          assert.equal(e.name, 'Error');
+          assert.equal(e.status, 401);
+          return true;
+        }
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('Preserves status 403 on deactivated or locked account', async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () => {
+        return {
+          ok: false,
+          status: 403,
+          statusText: 'Forbidden',
+          json: async () => ({ detail: 'User account is deactivated.' }),
+        } as Response;
+      }) as typeof fetch;
+
+      await assert.rejects(
+        async () => {
+          await authGetMe();
+        },
+        (err: unknown) => {
+          const e = err as { status?: number; message?: string };
+          assert.equal(e.status, 403);
+          assert.equal(e.message, 'User account is deactivated.');
+          return true;
+        }
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('Returns status 503 with friendly unavailable message when auth is disabled', async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () => {
+        return {
+          ok: false,
+          status: 503,
+          statusText: 'Service Unavailable',
+          json: async () => ({ detail: 'Authentication disabled' }),
+        } as Response;
+      }) as typeof fetch;
+
+      await assert.rejects(
+        async () => {
+          await authGetMe();
+        },
+        (err: unknown) => {
+          const e = err as { status?: number; message?: string };
+          assert.equal(e.status, 503);
+          assert.equal(e.message, 'Authentication is temporarily unavailable.');
+          return true;
+        }
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('Aborts and rejects with timeout error when backend hangs past timeoutMs', async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const abortErr = new Error('The operation was aborted.');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+          });
+        });
+      }) as typeof fetch;
+
+      await assert.rejects(
+        async () => {
+          await authGetMe({ timeoutMs: 25 });
+        },
+        (err: unknown) => {
+          const e = err as { status?: number; isTimeout?: boolean; message?: string };
+          assert.equal(e.status, 504);
+          assert.equal(e.isTimeout, true);
+          return true;
+        }
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('createApiError preserves Error name while attaching status and timeout flags', () => {
+    const err = createApiError('Timed out', 504, true);
+    assert.equal(err.name, 'Error');
+    assert.equal(err.status, 504);
+    assert.equal(err.isTimeout, true);
+  });
+
+  it('Configures bounded auth timeout while allowing longer scan/export timeouts', () => {
+    assert.equal(AUTH_INIT_TIMEOUT_MS, 8000);
+    assert.ok(DEFAULT_REQUEST_TIMEOUT_MS >= 30000);
+    assert.ok(LONG_REQUEST_TIMEOUT_MS >= 60000);
+  });
+
+  it('triggerScan preserves HTTP status on error responses', async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () => {
+        return {
+          ok: false,
+          status: 403,
+          statusText: 'Forbidden',
+          json: async () => ({ detail: 'Email verification required.' }),
+        } as Response;
+      }) as typeof fetch;
+
+      await assert.rejects(
+        async () => {
+          await triggerScan('proj-1');
+        },
+        (err: unknown) => {
+          const e = err as { status?: number; message?: string };
+          assert.equal(e.status, 403);
+          assert.equal(e.message, 'Email verification required.');
+          return true;
+        }
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('downloadAuthenticatedReport preserves HTTP status on failure', async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () => {
+        return {
+          ok: false,
+          status: 401,
+          statusText: 'Unauthorized',
+          json: async () => ({ detail: 'Authentication required.' }),
+        } as Response;
+      }) as typeof fetch;
+
+      await assert.rejects(
+        async () => {
+          await downloadAuthenticatedReport('/api/reports/export/pdf', 'report.pdf');
+        },
+        (err: unknown) => {
+          const e = err as { status?: number; message?: string };
+          assert.equal(e.status, 401);
+          assert.equal(e.message, 'Authentication required.');
+          return true;
+        }
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }

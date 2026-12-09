@@ -112,19 +112,62 @@ export function getMemoryCsrfToken(): string | null {
   return inMemoryCsrfToken;
 }
 
+export const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
+export const LONG_REQUEST_TIMEOUT_MS = 60000;
+export const AUTH_INIT_TIMEOUT_MS = 8000;
+
+export type ApiError = Error & { status?: number; isTimeout?: boolean };
+
+export function createApiError(
+  message: string,
+  status?: number,
+  isTimeout = false
+): ApiError {
+  const error = new Error(message) as ApiError;
+  if (status !== undefined) {
+    error.status = status;
+  }
+  if (isTimeout) {
+    error.isTimeout = true;
+  }
+  return error;
+}
+
+export function isAuthStatusError(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  return status === 401 || status === 403 || status === 503;
+}
+
+async function parseErrorResponse(res: Response, fallbackMessage: string): Promise<ApiError> {
+  const err = await res.json().catch(() => ({}));
+  const detail =
+    typeof err?.detail === 'string'
+      ? err.detail
+      : typeof err?.detail?.message === 'string'
+      ? err.detail.message
+      : undefined;
+  return createApiError(detail || fallbackMessage, res.status);
+}
+
+export interface SecureFetchOptions extends RequestInit {
+  timeoutMs?: number;
+}
+
 /**
  * Robust wrapper around fetch providing:
  * 1. Strict credentials inclusion (`credentials: 'include'`) for HttpOnly cookie transport.
  * 2. Automatic injection of `X-CSRF-Token` header for state-changing HTTP requests.
+ * 3. Bounded request timeout with clean AbortController cleanup.
  */
-async function secureFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
-  const method = (init.method || 'GET').toUpperCase();
-  const headers = new Headers(init.headers || {});
+async function secureFetch(input: RequestInfo | URL, init: SecureFetchOptions = {}): Promise<Response> {
+  const { timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, signal: externalSignal, ...fetchInit } = init;
+  const method = (fetchInit.method || 'GET').toUpperCase();
+  const headers = new Headers(fetchInit.headers || {});
 
   // Add credentials mode if not explicitly set
   const requestInit: RequestInit = {
-    ...init,
-    credentials: init.credentials || 'include',
+    ...fetchInit,
+    credentials: fetchInit.credentials || 'include',
   };
 
   // State-changing requests require the session-bound anti-CSRF token
@@ -135,7 +178,47 @@ async function secureFetch(input: RequestInfo | URL, init: RequestInit = {}): Pr
   }
 
   requestInit.headers = headers;
-  return fetch(input, requestInit);
+
+  const controller = new AbortController();
+  let didTimeout = false;
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+
+  const onExternalAbort = () => {
+    controller.abort(externalSignal?.reason);
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  if (timeoutMs > 0) {
+    timeoutId = setTimeout(() => {
+      didTimeout = true;
+      controller.abort();
+    }, timeoutMs);
+  }
+
+  requestInit.signal = controller.signal;
+
+  try {
+    return await fetch(input, requestInit);
+  } catch (err: unknown) {
+    if (didTimeout) {
+      throw createApiError('Request timed out. The server took too long to respond.', 504, true);
+    }
+    throw err;
+  } finally {
+    if (timeoutId !== undefined) {
+      clearTimeout(timeoutId);
+    }
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
 }
 
 // =====================================================================
@@ -150,10 +233,9 @@ export async function authRegister(payload: RegisterPayload): Promise<AuthRespon
   });
   if (!res.ok) {
     if (res.status === 503) {
-      throw new Error('Authentication is temporarily unavailable. Please try again later.');
+      throw createApiError('Authentication is temporarily unavailable. Please try again later.', 503);
     }
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Registration failed (${res.statusText})`);
+    throw await parseErrorResponse(res, `Registration failed (${res.statusText})`);
   }
   const data: AuthResponse = await res.json();
   if (data.csrf_token) {
@@ -170,10 +252,9 @@ export async function authLogin(payload: LoginPayload): Promise<AuthResponse> {
   });
   if (!res.ok) {
     if (res.status === 503) {
-      throw new Error('Authentication is temporarily unavailable. Please try again later.');
+      throw createApiError('Authentication is temporarily unavailable. Please try again later.', 503);
     }
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Login failed (${res.statusText})`);
+    throw await parseErrorResponse(res, `Login failed (${res.statusText})`);
   }
   const data: AuthResponse = await res.json();
   if (data.csrf_token) {
@@ -188,8 +269,7 @@ export async function authLogout(): Promise<{ message: string }> {
       method: 'POST',
     });
     if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || 'Logout failed');
+      throw await parseErrorResponse(res, 'Logout failed');
     }
     return res.json();
   } finally {
@@ -198,11 +278,19 @@ export async function authLogout(): Promise<{ message: string }> {
   }
 }
 
-export async function authGetMe(): Promise<User> {
-  const res = await secureFetch(apiUrl('/api/auth/me'));
+export async function authGetMe(options?: {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}): Promise<User> {
+  const res = await secureFetch(apiUrl('/api/auth/me'), {
+    signal: options?.signal,
+    timeoutMs: options?.timeoutMs ?? AUTH_INIT_TIMEOUT_MS,
+  });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Authentication check failed: ${res.statusText}`);
+    if (res.status === 503) {
+      throw createApiError('Authentication is temporarily unavailable.', 503);
+    }
+    throw await parseErrorResponse(res, `Authentication check failed: ${res.statusText}`);
   }
   const data: User = await res.json();
   if (data.csrf_token) {
@@ -218,8 +306,7 @@ export async function authUpdateProfile(payload: ProfileUpdatePayload): Promise<
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to update profile: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to update profile: ${res.statusText}`);
   }
   const data: User = await res.json();
   if (data.csrf_token) {
@@ -235,8 +322,7 @@ export async function authRequestPasswordReset(email: string): Promise<{ message
     body: JSON.stringify({ email }),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to request password reset: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to request password reset: ${res.statusText}`);
   }
   return res.json();
 }
@@ -248,8 +334,7 @@ export async function authConfirmPasswordReset(token: string, newPassword: strin
     body: JSON.stringify({ token, new_password: newPassword }),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to reset password: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to reset password: ${res.statusText}`);
   }
   return res.json();
 }
@@ -261,8 +346,7 @@ export async function authRequestEmailVerification(email?: string): Promise<{ me
     body: JSON.stringify(email ? { email } : {}),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to request verification email: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to request verification email: ${res.statusText}`);
   }
   return res.json();
 }
@@ -274,8 +358,7 @@ export async function authConfirmEmailVerification(token: string): Promise<{ mes
     body: JSON.stringify({ token }),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to verify email: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to verify email: ${res.statusText}`);
   }
   return res.json();
 }
@@ -293,6 +376,7 @@ export async function fetchSystemHealth(): Promise<{
   try {
     const response = await secureFetch(apiUrl('/api/system/health'), {
       headers: { Accept: 'application/json' },
+      timeoutMs: AUTH_INIT_TIMEOUT_MS,
     });
     const latencyMs = Math.round(performance.now() - start);
 
@@ -318,7 +402,7 @@ export async function fetchSystemHealth(): Promise<{
 
 export async function fetchProjects(): Promise<Project[]> {
   const res = await secureFetch(apiUrl('/api/projects'));
-  if (!res.ok) throw new Error(`Failed to fetch projects: ${res.statusText}`);
+  if (!res.ok) throw await parseErrorResponse(res, `Failed to fetch projects: ${res.statusText}`);
   return res.json();
 }
 
@@ -329,8 +413,7 @@ export async function createProject(payload: ProjectCreate): Promise<Project> {
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to create project: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to create project: ${res.statusText}`);
   }
   return res.json();
 }
@@ -338,8 +421,7 @@ export async function createProject(payload: ProjectCreate): Promise<Project> {
 export async function fetchProject(id: string): Promise<Project> {
   const res = await secureFetch(apiUrl(`/api/projects/${id}`));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch project: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch project: ${res.statusText}`);
   }
   return res.json();
 }
@@ -347,10 +429,10 @@ export async function fetchProject(id: string): Promise<Project> {
 export async function triggerScan(projectId: string): Promise<Scan> {
   const res = await secureFetch(apiUrl(`/api/projects/${projectId}/scans`), {
     method: 'POST',
+    timeoutMs: LONG_REQUEST_TIMEOUT_MS,
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to trigger scan: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to trigger scan: ${res.statusText}`);
   }
   return res.json();
 }
@@ -358,8 +440,7 @@ export async function triggerScan(projectId: string): Promise<Scan> {
 export async function fetchScan(scanId: string): Promise<Scan> {
   const res = await secureFetch(apiUrl(`/api/scans/${scanId}`));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch scan: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch scan: ${res.statusText}`);
   }
   return res.json();
 }
@@ -367,15 +448,14 @@ export async function fetchScan(scanId: string): Promise<Scan> {
 export async function fetchScanFindings(scanId: string): Promise<Finding[]> {
   const res = await secureFetch(apiUrl(`/api/scans/${scanId}/findings`));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch findings: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch findings: ${res.statusText}`);
   }
   return res.json();
 }
 
 export async function fetchScanSummary(scanId: string): Promise<ScanSummary> {
   const res = await secureFetch(apiUrl(`/api/scans/${scanId}/summary`));
-  if (!res.ok) throw new Error(`Failed to fetch scan summary: ${res.statusText}`);
+  if (!res.ok) throw await parseErrorResponse(res, `Failed to fetch scan summary: ${res.statusText}`);
   return res.json();
 }
 
@@ -395,8 +475,7 @@ export async function updateFindingStatus(
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail?.message || err.detail || `Failed to update finding status: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to update finding status: ${res.statusText}`);
   }
   return res.json();
 }
@@ -404,8 +483,7 @@ export async function updateFindingStatus(
 export async function fetchFindingHistory(findingId: string): Promise<FindingStatusEvent[]> {
   const res = await secureFetch(apiUrl(`/api/findings/${findingId}/history`));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch finding history: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch finding history: ${res.statusText}`);
   }
   return res.json();
 }
@@ -428,8 +506,7 @@ export async function fetchFindings(params?: FindingFilterParams): Promise<Pagin
   const url = qs ? `/api/findings?${qs}` : '/api/findings';
   const res = await secureFetch(apiUrl(url));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch findings: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch findings: ${res.statusText}`);
   }
   return res.json();
 }
@@ -442,8 +519,7 @@ export async function fetchFindingsSummary(params?: { project_id?: string; scan_
   const url = qs ? `/api/findings/summary?${qs}` : '/api/findings/summary';
   const res = await secureFetch(apiUrl(url));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch findings summary: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch findings summary: ${res.statusText}`);
   }
   return res.json();
 }
@@ -451,8 +527,7 @@ export async function fetchFindingsSummary(params?: { project_id?: string; scan_
 export async function fetchFinding(findingId: string): Promise<Finding> {
   const res = await secureFetch(apiUrl(`/api/findings/${findingId}`));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch finding: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch finding: ${res.statusText}`);
   }
   return res.json();
 }
@@ -467,8 +542,7 @@ export async function updateProject(
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to update project: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to update project: ${res.statusText}`);
   }
   return res.json();
 }
@@ -480,8 +554,7 @@ export async function deleteProject(
     method: 'DELETE',
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to delete project: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to delete project: ${res.statusText}`);
   }
   return res.json();
 }
@@ -491,22 +564,20 @@ export async function claimProject(projectId: string): Promise<Project> {
     method: 'POST',
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to claim project: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to claim project: ${res.statusText}`);
   }
   return res.json();
 }
 
 // =====================================================================
-// Phase 5: Deep Risk Analytics API Endpoints
+// Deep Risk Analytics API Endpoints
 // =====================================================================
 
 export async function fetchRiskSummary(projectId?: string): Promise<RiskSummaryResponse> {
   const url = projectId ? `/api/analytics/risk-summary?project_id=${encodeURIComponent(projectId)}` : '/api/analytics/risk-summary';
   const res = await secureFetch(apiUrl(url));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch risk summary: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch risk summary: ${res.statusText}`);
   }
   return res.json();
 }
@@ -519,8 +590,7 @@ export async function fetchPostureTrends(params?: { project_id?: string; days?: 
   const url = qs ? `/api/analytics/posture-trends?${qs}` : '/api/analytics/posture-trends';
   const res = await secureFetch(apiUrl(url));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch posture trends: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch posture trends: ${res.statusText}`);
   }
   return res.json();
 }
@@ -528,21 +598,19 @@ export async function fetchPostureTrends(params?: { project_id?: string; days?: 
 export async function fetchProjectRankings(limit = 50): Promise<ProjectRankingsResponse> {
   const res = await secureFetch(apiUrl(`/api/analytics/project-rankings?limit=${limit}`));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch project rankings: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch project rankings: ${res.statusText}`);
   }
   return res.json();
 }
 
 // =====================================================================
-// Phase 6: Code Repository Security API Endpoints
+// Code Repository Security API Endpoints
 // =====================================================================
 
 export async function fetchRepositories(): Promise<Repository[]> {
   const res = await secureFetch(apiUrl('/api/repositories'));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch repositories: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch repositories: ${res.statusText}`);
   }
   return res.json();
 }
@@ -554,8 +622,7 @@ export async function createRepository(payload: RepositoryCreate): Promise<Repos
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to register repository: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to register repository: ${res.statusText}`);
   }
   return res.json();
 }
@@ -563,8 +630,7 @@ export async function createRepository(payload: RepositoryCreate): Promise<Repos
 export async function fetchRepository(repoId: string): Promise<Repository> {
   const res = await secureFetch(apiUrl(`/api/repositories/${repoId}`));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch repository: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch repository: ${res.statusText}`);
   }
   return res.json();
 }
@@ -574,8 +640,7 @@ export async function deleteRepository(repoId: string): Promise<{ success: boole
     method: 'DELETE',
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to delete repository: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to delete repository: ${res.statusText}`);
   }
   return res.json();
 }
@@ -589,10 +654,10 @@ export async function triggerRepoScan(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(files || {}),
+    timeoutMs: LONG_REQUEST_TIMEOUT_MS,
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to execute repository scan: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to execute repository scan: ${res.statusText}`);
   }
   return res.json();
 }
@@ -600,8 +665,7 @@ export async function triggerRepoScan(
 export async function fetchRepoScans(repoId: string): Promise<RepoScan[]> {
   const res = await secureFetch(apiUrl(`/api/repositories/${repoId}/scans`));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch repository scans: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch repository scans: ${res.statusText}`);
   }
   return res.json();
 }
@@ -618,8 +682,7 @@ export async function fetchRepoFindings(
   const url = qs ? `/api/repositories/${repoId}/findings?${qs}` : `/api/repositories/${repoId}/findings`;
   const res = await secureFetch(apiUrl(url));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch repository findings: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch repository findings: ${res.statusText}`);
   }
   return res.json();
 }
@@ -634,14 +697,13 @@ export async function updateRepoFindingStatus(
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to update finding status: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to update finding status: ${res.statusText}`);
   }
   return res.json();
 }
 
 // ---------------------------------------------------------
-// Phase 7: API Security Assessment
+// API Security Assessment
 // ---------------------------------------------------------
 
 export async function importApiSpec(payload: ApiSpecImportPayload): Promise<ApiSpec> {
@@ -649,10 +711,10 @@ export async function importApiSpec(payload: ApiSpecImportPayload): Promise<ApiS
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
+    timeoutMs: LONG_REQUEST_TIMEOUT_MS,
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to import API specification: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to import API specification: ${res.statusText}`);
   }
   return res.json();
 }
@@ -660,8 +722,7 @@ export async function importApiSpec(payload: ApiSpecImportPayload): Promise<ApiS
 export async function fetchApiSpecs(): Promise<ApiSpec[]> {
   const res = await secureFetch(apiUrl('/api/api-security/specs'));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch API specs: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch API specs: ${res.statusText}`);
   }
   return res.json();
 }
@@ -669,8 +730,7 @@ export async function fetchApiSpecs(): Promise<ApiSpec[]> {
 export async function fetchApiSpec(specId: string): Promise<ApiSpec> {
   const res = await secureFetch(apiUrl(`/api/api-security/specs/${specId}`));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch API spec: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch API spec: ${res.statusText}`);
   }
   return res.json();
 }
@@ -680,16 +740,14 @@ export async function deleteApiSpec(specId: string): Promise<void> {
     method: 'DELETE',
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to delete API spec: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to delete API spec: ${res.statusText}`);
   }
 }
 
 export async function fetchApiEndpoints(specId: string): Promise<ApiEndpoint[]> {
   const res = await secureFetch(apiUrl(`/api/api-security/specs/${specId}/endpoints`));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch API endpoints: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch API endpoints: ${res.statusText}`);
   }
   return res.json();
 }
@@ -705,8 +763,7 @@ export async function fetchApiFindings(
   const url = qs ? `/api/api-security/specs/${specId}/findings?${qs}` : `/api/api-security/specs/${specId}/findings`;
   const res = await secureFetch(apiUrl(url));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch API findings: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch API findings: ${res.statusText}`);
   }
   return res.json();
 }
@@ -721,14 +778,13 @@ export async function updateApiFindingStatus(
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to update API finding status: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to update API finding status: ${res.statusText}`);
   }
   return res.json();
 }
 
 // ---------------------------------------------------------
-// Phase 8: Cloud Security Posture (CSPM)
+// Cloud Security Posture (CSPM)
 // ---------------------------------------------------------
 
 export async function createCloudAccount(payload: CloudAccountCreate): Promise<CloudAccount> {
@@ -738,8 +794,7 @@ export async function createCloudAccount(payload: CloudAccountCreate): Promise<C
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to connect cloud account: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to connect cloud account: ${res.statusText}`);
   }
   return res.json();
 }
@@ -747,8 +802,7 @@ export async function createCloudAccount(payload: CloudAccountCreate): Promise<C
 export async function fetchCloudAccounts(): Promise<CloudAccount[]> {
   const res = await secureFetch(apiUrl('/api/cloud-security/accounts'));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch cloud accounts: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch cloud accounts: ${res.statusText}`);
   }
   return res.json();
 }
@@ -756,8 +810,7 @@ export async function fetchCloudAccounts(): Promise<CloudAccount[]> {
 export async function fetchCloudAccount(accountId: string): Promise<CloudAccount> {
   const res = await secureFetch(apiUrl(`/api/cloud-security/accounts/${accountId}`));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch cloud account: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch cloud account: ${res.statusText}`);
   }
   return res.json();
 }
@@ -767,8 +820,7 @@ export async function deleteCloudAccount(accountId: string): Promise<void> {
     method: 'DELETE',
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to delete cloud account: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to delete cloud account: ${res.statusText}`);
   }
 }
 
@@ -777,10 +829,10 @@ export async function scanCloudAccount(accountId: string, configData?: Record<st
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ config_data: configData || null }),
+    timeoutMs: LONG_REQUEST_TIMEOUT_MS,
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to scan cloud account: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to scan cloud account: ${res.statusText}`);
   }
   return res.json();
 }
@@ -797,8 +849,7 @@ export async function fetchCloudFindings(
   const url = qs ? `/api/cloud-security/accounts/${accountId}/findings?${qs}` : `/api/cloud-security/accounts/${accountId}/findings`;
   const res = await secureFetch(apiUrl(url));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch cloud findings: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch cloud findings: ${res.statusText}`);
   }
   return res.json();
 }
@@ -813,21 +864,19 @@ export async function updateCloudFindingStatus(
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to update cloud finding status: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to update cloud finding status: ${res.statusText}`);
   }
   return res.json();
 }
 
 // ---------------------------------------------------------
-// Phase 9: Reports and Export Engine
+// Reports and Export Engine
 // ---------------------------------------------------------
 
 export async function fetchReportSummary(): Promise<ReportSummaryResponse> {
   const res = await secureFetch(apiUrl('/api/reports/summary'));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch report summary: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch report summary: ${res.statusText}`);
   }
   return res.json();
 }
@@ -848,15 +897,38 @@ export function getPostureJsonExportUrl(): string {
   return apiUrl('/api/reports/export/json');
 }
 
+export async function downloadAuthenticatedReport(url: string, filename: string): Promise<void> {
+  const res = await secureFetch(url, { timeoutMs: LONG_REQUEST_TIMEOUT_MS });
+  if (!res.ok) {
+    throw await parseErrorResponse(res, `Export failed: ${res.statusText}`);
+  }
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+}
+
+export async function fetchAuthenticatedReportHtml(url: string): Promise<string> {
+  const res = await secureFetch(url, { timeoutMs: LONG_REQUEST_TIMEOUT_MS });
+  if (!res.ok) {
+    throw await parseErrorResponse(res, `Failed to load executive report: ${res.statusText}`);
+  }
+  return res.text();
+}
+
 // ---------------------------------------------------------
-// Phase 10: Settings & Session Management
+// Settings & Session Management
 // ---------------------------------------------------------
 
 export async function fetchProfile(): Promise<UserProfileResponse> {
   const res = await secureFetch(apiUrl('/api/settings/profile'));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch user profile: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch user profile: ${res.statusText}`);
   }
   return res.json();
 }
@@ -868,8 +940,7 @@ export async function updateProfile(payload: { full_name: string }): Promise<Use
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to update user profile: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to update user profile: ${res.statusText}`);
   }
   return res.json();
 }
@@ -881,8 +952,7 @@ export async function changePassword(payload: PasswordChangePayload): Promise<{ 
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to change password: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to change password: ${res.statusText}`);
   }
   return res.json();
 }
@@ -890,8 +960,7 @@ export async function changePassword(payload: PasswordChangePayload): Promise<{ 
 export async function fetchActiveSessions(): Promise<UserSessionItem[]> {
   const res = await secureFetch(apiUrl('/api/settings/sessions'));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch active sessions: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch active sessions: ${res.statusText}`);
   }
   return res.json();
 }
@@ -901,8 +970,7 @@ export async function revokeSession(sessionId: string): Promise<{ message: strin
     method: 'DELETE',
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to revoke session: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to revoke session: ${res.statusText}`);
   }
   return res.json();
 }
@@ -912,8 +980,7 @@ export async function revokeOtherSessions(): Promise<{ message: string; revoked_
     method: 'POST',
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to revoke other sessions: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to revoke other sessions: ${res.statusText}`);
   }
   return res.json();
 }
@@ -921,8 +988,7 @@ export async function revokeOtherSessions(): Promise<{ message: string; revoked_
 export async function fetchUserPreferences(): Promise<UserSettingsResponse> {
   const res = await secureFetch(apiUrl('/api/settings/preferences'));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch preferences: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch preferences: ${res.statusText}`);
   }
   return res.json();
 }
@@ -934,21 +1000,19 @@ export async function updateUserPreferences(payload: UserSettingsUpdatePayload):
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to update preferences: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to update preferences: ${res.statusText}`);
   }
   return res.json();
 }
 
 // ---------------------------------------------------------
-// Phase 11: Integrations and Automation
+// Integrations and Automation
 // ---------------------------------------------------------
 
 export async function fetchWebhooks(): Promise<WebhookEndpoint[]> {
   const res = await secureFetch(apiUrl('/api/integrations/webhooks'));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch webhooks: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch webhooks: ${res.statusText}`);
   }
   return res.json();
 }
@@ -960,8 +1024,7 @@ export async function createWebhook(payload: WebhookCreatePayload): Promise<Webh
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to create webhook: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to create webhook: ${res.statusText}`);
   }
   return res.json();
 }
@@ -971,8 +1034,7 @@ export async function deleteWebhook(webhookId: string): Promise<void> {
     method: 'DELETE',
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to delete webhook: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to delete webhook: ${res.statusText}`);
   }
 }
 
@@ -981,8 +1043,7 @@ export async function testWebhook(webhookId: string): Promise<WebhookTestResult>
     method: 'POST',
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to test webhook: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to test webhook: ${res.statusText}`);
   }
   return res.json();
 }
@@ -990,8 +1051,7 @@ export async function testWebhook(webhookId: string): Promise<WebhookTestResult>
 export async function fetchSchedules(): Promise<ScanSchedule[]> {
   const res = await secureFetch(apiUrl('/api/integrations/schedules'));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch scan schedules: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch scan schedules: ${res.statusText}`);
   }
   return res.json();
 }
@@ -1003,8 +1063,7 @@ export async function createSchedule(payload: ScanScheduleCreatePayload): Promis
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to create scan schedule: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to create scan schedule: ${res.statusText}`);
   }
   return res.json();
 }
@@ -1014,8 +1073,7 @@ export async function deleteSchedule(scheduleId: string): Promise<void> {
     method: 'DELETE',
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to delete scan schedule: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to delete scan schedule: ${res.statusText}`);
   }
 }
 
@@ -1024,8 +1082,7 @@ export async function executeScanSchedule(scheduleId: string): Promise<{ message
     method: 'POST',
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to trigger scheduled scan: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to trigger scheduled scan: ${res.statusText}`);
   }
   return res.json();
 }
@@ -1033,14 +1090,13 @@ export async function executeScanSchedule(scheduleId: string): Promise<{ message
 export async function fetchSiemEvents(): Promise<SiemLogItem[]> {
   const res = await secureFetch(apiUrl('/api/integrations/siem/events'));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch SIEM events: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch SIEM events: ${res.statusText}`);
   }
   return res.json();
 }
 
 // ---------------------------------------------------------
-// Phase 12: Enterprise Governance & Multi-Tenant Workspaces
+// Enterprise Governance & Multi-Tenant Workspaces
 // ---------------------------------------------------------
 
 export async function createWorkspace(payload: WorkspaceCreatePayload): Promise<Workspace> {
@@ -1050,8 +1106,7 @@ export async function createWorkspace(payload: WorkspaceCreatePayload): Promise<
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to create workspace: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to create workspace: ${res.statusText}`);
   }
   return res.json();
 }
@@ -1059,8 +1114,7 @@ export async function createWorkspace(payload: WorkspaceCreatePayload): Promise<
 export async function fetchWorkspaces(): Promise<Workspace[]> {
   const res = await secureFetch(apiUrl('/api/workspaces'));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch workspaces: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch workspaces: ${res.statusText}`);
   }
   return res.json();
 }
@@ -1068,8 +1122,7 @@ export async function fetchWorkspaces(): Promise<Workspace[]> {
 export async function fetchWorkspace(workspaceId: string): Promise<Workspace> {
   const res = await secureFetch(apiUrl(`/api/workspaces/${workspaceId}`));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch workspace: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch workspace: ${res.statusText}`);
   }
   return res.json();
 }
@@ -1077,8 +1130,7 @@ export async function fetchWorkspace(workspaceId: string): Promise<Workspace> {
 export async function fetchWorkspaceMembers(workspaceId: string): Promise<WorkspaceMember[]> {
   const res = await secureFetch(apiUrl(`/api/workspaces/${workspaceId}/members`));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch workspace members: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch workspace members: ${res.statusText}`);
   }
   return res.json();
 }
@@ -1093,8 +1145,7 @@ export async function inviteWorkspaceMember(
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to invite member: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to invite member: ${res.statusText}`);
   }
   return res.json();
 }
@@ -1110,8 +1161,7 @@ export async function updateWorkspaceMemberRole(
     body: JSON.stringify({ role }),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to update member role: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to update member role: ${res.statusText}`);
   }
   return res.json();
 }
@@ -1121,16 +1171,14 @@ export async function removeWorkspaceMember(workspaceId: string, userId: string)
     method: 'DELETE',
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to remove member: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to remove member: ${res.statusText}`);
   }
 }
 
 export async function fetchWorkspaceAuditLogs(workspaceId: string): Promise<WorkspaceAuditLog[]> {
   const res = await secureFetch(apiUrl(`/api/workspaces/${workspaceId}/audit-logs`));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Failed to fetch audit logs: ${res.statusText}`);
+    throw await parseErrorResponse(res, `Failed to fetch audit logs: ${res.statusText}`);
   }
   return res.json();
 }

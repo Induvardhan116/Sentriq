@@ -25,6 +25,7 @@ import {
   executeScanSchedule,
   fetchSiemEvents,
   fetchProjects,
+  isAuthStatusError,
 } from '../services/api';
 import {
   WebhookEndpoint,
@@ -32,9 +33,17 @@ import {
   SiemLogItem,
 } from '../types/integration';
 import { Project } from '../types/project';
+import { AuthRequiredState } from './AuthRequiredState';
+import { useAuth } from '../context/AuthContext';
 
 export const IntegrationsView: React.FC = () => {
+  const { authStatus } = useAuth();
   const [activeTab, setActiveTab] = useState<'webhooks' | 'schedules' | 'siem'>('webhooks');
+  const [authBlocked, setAuthBlocked] = useState(false);
+  const [authDisabledError, setAuthDisabledError] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<{ text: string; isError: boolean } | null>(null);
+  const [confirmDeleteWebhookId, setConfirmDeleteWebhookId] = useState<string | null>(null);
+  const [confirmDeleteScheduleId, setConfirmDeleteScheduleId] = useState<string | null>(null);
 
   // Webhooks state
   const [webhooks, setWebhooks] = useState<WebhookEndpoint[]>([]);
@@ -65,18 +74,36 @@ export const IntegrationsView: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
 
   const loadWebhooks = useCallback(async () => {
+    if (authStatus === 'loading') return;
+    if (authStatus === 'unauthenticated' || authStatus === 'unavailable') {
+      setWebhooks([]);
+      setAuthBlocked(true);
+      setAuthDisabledError(authStatus === 'unavailable');
+      setLoadingWebhooks(false);
+      return;
+    }
+
     try {
       setLoadingWebhooks(true);
+      setAuthBlocked(false);
+      setAuthDisabledError(false);
       const data = await fetchWebhooks();
       setWebhooks(data);
     } catch (err) {
-      console.error('Failed to load webhooks:', err);
+      const status = (err as { status?: number })?.status;
+      if (isAuthStatusError(err)) {
+        setAuthBlocked(true);
+        setAuthDisabledError(status === 503);
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to load webhooks');
+      }
     } finally {
       setLoadingWebhooks(false);
     }
-  }, []);
+  }, [authStatus]);
 
   const loadSchedules = useCallback(async () => {
+    if (authStatus !== 'authenticated') return;
     try {
       setLoadingSchedules(true);
       const [scheds, projs] = await Promise.all([
@@ -93,9 +120,10 @@ export const IntegrationsView: React.FC = () => {
     } finally {
       setLoadingSchedules(false);
     }
-  }, [selectedProjectId]);
+  }, [selectedProjectId, authStatus]);
 
   const loadSiem = useCallback(async () => {
+    if (authStatus !== 'authenticated') return;
     try {
       setLoadingSiem(true);
       const data = await fetchSiemEvents();
@@ -105,7 +133,7 @@ export const IntegrationsView: React.FC = () => {
     } finally {
       setLoadingSiem(false);
     }
-  }, []);
+  }, [authStatus]);
 
   useEffect(() => {
     loadWebhooks();
@@ -137,12 +165,16 @@ export const IntegrationsView: React.FC = () => {
   };
 
   const handleDeleteWebhook = async (id: string) => {
-    if (!window.confirm('Delete this webhook endpoint?')) return;
     try {
       await deleteWebhook(id);
       setWebhooks((prev) => prev.filter((w) => w.id !== id));
+      setConfirmDeleteWebhookId(null);
+      setStatusMsg({ text: 'Webhook endpoint removed.', isError: false });
     } catch (err) {
-      alert(err instanceof Error ? err.message : 'Failed to delete webhook');
+      setStatusMsg({
+        text: err instanceof Error ? err.message : 'Failed to delete webhook',
+        isError: true,
+      });
     }
   };
 
@@ -188,23 +220,31 @@ export const IntegrationsView: React.FC = () => {
   };
 
   const handleDeleteSchedule = async (id: string) => {
-    if (!window.confirm('Delete this recurring scan schedule?')) return;
     try {
       await deleteSchedule(id);
       setSchedules((prev) => prev.filter((s) => s.id !== id));
+      setConfirmDeleteScheduleId(null);
+      setStatusMsg({ text: 'Recurring scan schedule deleted.', isError: false });
     } catch (err) {
-      alert(err instanceof Error ? err.message : 'Failed to delete schedule');
+      setStatusMsg({
+        text: err instanceof Error ? err.message : 'Failed to delete schedule',
+        isError: true,
+      });
     }
   };
 
   const handleRunScheduleNow = async (id: string) => {
     try {
       setRunningScheduleId(id);
+      setStatusMsg(null);
       const res = await executeScanSchedule(id);
-      alert(res.message);
+      setStatusMsg({ text: res.message, isError: false });
       await loadSchedules();
     } catch (err) {
-      alert(err instanceof Error ? err.message : 'Failed to execute scheduled scan');
+      setStatusMsg({
+        text: err instanceof Error ? err.message : 'Failed to execute scheduled scan',
+        isError: true,
+      });
     } finally {
       setRunningScheduleId(null);
     }
@@ -225,9 +265,6 @@ export const IntegrationsView: React.FC = () => {
             <h1 style={{ fontSize: '1.4rem', fontWeight: 700, color: 'var(--text-primary)', margin: 0 }}>
               Integrations, Webhooks & Automation
             </h1>
-            <span className="badge badge-cyan" style={{ fontSize: '0.72rem' }}>
-              Phase 11 Active
-            </span>
           </div>
           <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', margin: '4px 0 0' }}>
             Real-time outbound security alerts, automated recurring scan schedules, and SIEM CEF event streaming.
@@ -272,8 +309,30 @@ export const IntegrationsView: React.FC = () => {
         </div>
       )}
 
+      {statusMsg && (
+        <div className={`alert-banner ${statusMsg.isError ? 'alert-danger' : 'alert-info'}`}>
+          <span>{statusMsg.text}</span>
+        </div>
+      )}
+
+      {authBlocked ? (
+        <AuthRequiredState
+          authDisabled={authDisabledError}
+          onRetry={() => {
+            loadWebhooks();
+            loadSchedules();
+            loadSiem();
+          }}
+          description={
+            authDisabledError
+              ? 'Authentication is currently disabled on this environment. Webhooks, scheduled scans, and SIEM streams are protected.'
+              : 'Sign in to configure outbound webhooks, scan schedules, and SIEM event feeds.'
+          }
+        />
+      ) : (
+      <>
       {/* Tabs */}
-      <div style={{ display: 'flex', gap: '8px', borderBottom: '1px solid var(--border-color)', paddingBottom: '8px' }}>
+      <div className="tab-bar">
         <button
           className={`btn-tab ${activeTab === 'webhooks' ? 'active' : ''}`}
           onClick={() => setActiveTab('webhooks')}
@@ -423,14 +482,37 @@ export const IntegrationsView: React.FC = () => {
                     <Send size={13} className={testingId === wh.id ? 'spin' : ''} />
                     {testingId === wh.id ? 'Sending...' : 'Test Ping'}
                   </button>
-                  <button
-                    className="btn-icon"
-                    onClick={() => handleDeleteWebhook(wh.id)}
-                    title="Delete webhook"
-                    style={{ color: 'var(--text-muted)' }}
-                  >
-                    <Trash2 size={16} />
-                  </button>
+                  {confirmDeleteWebhookId === wh.id ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn-danger"
+                        onClick={() => handleDeleteWebhook(wh.id)}
+                        style={{ fontSize: '0.74rem', padding: '4px 8px' }}
+                      >
+                        Confirm
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => setConfirmDeleteWebhookId(null)}
+                        style={{ fontSize: '0.74rem', padding: '4px 8px' }}
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-icon"
+                      onClick={() => setConfirmDeleteWebhookId(wh.id)}
+                      title="Delete webhook"
+                      aria-label={`Delete ${wh.name}`}
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      <Trash2 size={16} />
+                    </button>
+                  )}
                 </div>
               </div>
             ))
@@ -501,14 +583,37 @@ export const IntegrationsView: React.FC = () => {
                     <Play size={13} className={runningScheduleId === s.id ? 'spin' : ''} />
                     {runningScheduleId === s.id ? 'Executing...' : 'Run Now'}
                   </button>
-                  <button
-                    className="btn-icon"
-                    onClick={() => handleDeleteSchedule(s.id)}
-                    title="Delete schedule"
-                    style={{ color: 'var(--text-muted)' }}
-                  >
-                    <Trash2 size={16} />
-                  </button>
+                  {confirmDeleteScheduleId === s.id ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn-danger"
+                        onClick={() => handleDeleteSchedule(s.id)}
+                        style={{ fontSize: '0.74rem', padding: '4px 8px' }}
+                      >
+                        Confirm
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => setConfirmDeleteScheduleId(null)}
+                        style={{ fontSize: '0.74rem', padding: '4px 8px' }}
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-icon"
+                      onClick={() => setConfirmDeleteScheduleId(s.id)}
+                      title="Delete schedule"
+                      aria-label={`Delete schedule for ${s.target_name}`}
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      <Trash2 size={16} />
+                    </button>
+                  )}
                 </div>
               </div>
             ))
@@ -672,18 +777,24 @@ export const IntegrationsView: React.FC = () => {
                 <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 500, color: 'var(--text-secondary)', marginBottom: '4px' }}>
                   Select Project Target *
                 </label>
-                <select
-                  value={selectedProjectId}
-                  onChange={(e) => setSelectedProjectId(e.target.value)}
-                  className="input-field"
-                  style={{ width: '100%' }}
-                >
-                  {projects.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} ({p.target_url})
-                    </option>
-                  ))}
-                </select>
+                {projects.length === 0 ? (
+                  <div className="alert-banner alert-warning">
+                    <span>No projects available yet. Create a project before scheduling automated scans.</span>
+                  </div>
+                ) : (
+                  <select
+                    value={selectedProjectId}
+                    onChange={(e) => setSelectedProjectId(e.target.value)}
+                    className="input-field"
+                    style={{ width: '100%' }}
+                  >
+                    {projects.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.target_url})
+                      </option>
+                    ))}
+                  </select>
+                )}
               </div>
 
               <div>
@@ -706,13 +817,15 @@ export const IntegrationsView: React.FC = () => {
                 <button type="button" className="btn-secondary" onClick={() => setIsAddScheduleOpen(false)}>
                   Cancel
                 </button>
-                <button type="submit" className="btn-primary" disabled={submittingSchedule}>
+                <button type="submit" className="btn-primary" disabled={submittingSchedule || projects.length === 0}>
                   {submittingSchedule ? 'Scheduling...' : 'Save Schedule'}
                 </button>
               </div>
             </form>
           </div>
         </div>
+      )}
+      </>
       )}
     </div>
   );

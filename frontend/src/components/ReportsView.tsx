@@ -7,7 +7,6 @@ import {
   FileSpreadsheet,
   FileCode,
   ShieldCheck,
-  Sparkles,
 } from 'lucide-react';
 import {
   fetchReportSummary,
@@ -15,47 +14,136 @@ import {
   getPdfExportUrl,
   getFindingsCsvExportUrl,
   getPostureJsonExportUrl,
+  downloadAuthenticatedReport,
+  fetchAuthenticatedReportHtml,
+  isAuthStatusError,
 } from '../services/api';
 import { ReportSummaryResponse } from '../types/report';
+import { AuthRequiredState } from './AuthRequiredState';
+import { useAuth } from '../context/AuthContext';
 
 export const ReportsView: React.FC = () => {
+  const { authStatus } = useAuth();
   const [summary, setSummary] = useState<ReportSummaryResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const [exporting, setExporting] = useState<string | null>(null);
+  const [authBlocked, setAuthBlocked] = useState(false);
+  const [authDisabledError, setAuthDisabledError] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedReportType, setSelectedReportType] = useState<string>('executive');
 
   const loadSummary = useCallback(async () => {
+    if (authStatus === 'loading') return;
+    if (authStatus === 'unauthenticated' || authStatus === 'unavailable') {
+      setSummary(null);
+      setAuthBlocked(true);
+      setAuthDisabledError(authStatus === 'unavailable');
+      setLoading(false);
+      return;
+    }
+
     try {
       setLoading(true);
       setError(null);
+      setAuthBlocked(false);
+      setAuthDisabledError(false);
       const data = await fetchReportSummary();
       setSummary(data);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to fetch report summary');
+      const status = (err as { status?: number })?.status;
+      if (isAuthStatusError(err)) {
+        setAuthBlocked(true);
+        setAuthDisabledError(status === 503);
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to fetch report summary');
+      }
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [authStatus]);
 
   useEffect(() => {
     loadSummary();
   }, [loadSummary]);
 
-  const handleOpenExecutiveReport = () => {
-    window.open(getExecutiveReportUrl(), '_blank');
+  const handleOpenExecutiveReport = async () => {
+    // Open window synchronously inside click gesture to avoid popup blockers
+    const previewWindow = window.open('', '_blank');
+    try {
+      setExporting('html');
+      setError(null);
+      const html = await fetchAuthenticatedReportHtml(getExecutiveReportUrl());
+      const blob = new Blob([html], { type: 'text/html' });
+      const blobUrl = URL.createObjectURL(blob);
+
+      if (previewWindow && !previewWindow.closed) {
+        previewWindow.opener = null;
+        previewWindow.location.href = blobUrl;
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+      } else {
+        // Fallback download if browser popup blocker intercepted window.open
+        const link = document.createElement('a');
+        link.href = blobUrl;
+        link.download = 'sentriq-executive-report.html';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+      }
+    } catch (err) {
+      if (previewWindow && !previewWindow.closed) {
+        previewWindow.close();
+      }
+      setError(err instanceof Error ? err.message : 'Failed to open printable executive report.');
+    } finally {
+      setExporting(null);
+    }
   };
 
-  const handleDownloadPdf = (type?: string) => {
+  const handleDownloadPdf = async (type?: string) => {
     const target = type || selectedReportType;
-    window.location.href = getPdfExportUrl(target);
+    try {
+      setExporting('pdf');
+      setError(null);
+      await downloadAuthenticatedReport(
+        getPdfExportUrl(target),
+        `sentriq-${target}-report.pdf`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to export PDF report.');
+    } finally {
+      setExporting(null);
+    }
   };
 
-  const handleDownloadCsv = () => {
-    window.location.href = getFindingsCsvExportUrl();
+  const handleDownloadCsv = async () => {
+    try {
+      setExporting('csv');
+      setError(null);
+      await downloadAuthenticatedReport(
+        getFindingsCsvExportUrl(),
+        'sentriq-findings-export.csv'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to export CSV spreadsheet.');
+    } finally {
+      setExporting(null);
+    }
   };
 
-  const handleDownloadJson = () => {
-    window.location.href = getPostureJsonExportUrl();
+  const handleDownloadJson = async () => {
+    try {
+      setExporting('json');
+      setError(null);
+      await downloadAuthenticatedReport(
+        getPostureJsonExportUrl(),
+        'sentriq-posture-bundle.json'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to export JSON SIEM bundle.');
+    } finally {
+      setExporting(null);
+    }
   };
 
   const getSeverityBadgeClass = (severity: string) => {
@@ -78,11 +166,8 @@ export const ReportsView: React.FC = () => {
         <div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
             <h1 style={{ fontSize: '1.4rem', fontWeight: 700, color: 'var(--text-primary)', margin: 0 }}>
-              Reports & Compliance Export Engine
+              Reports & Compliance Exports
             </h1>
-            <span className="badge badge-cyan" style={{ fontSize: '0.72rem' }}>
-              Phase 9 Active
-            </span>
           </div>
           <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', margin: '4px 0 0' }}>
             Automated executive PDF reporting, CSV spreadsheet export, and machine-readable SIEM posture bundles.
@@ -105,6 +190,18 @@ export const ReportsView: React.FC = () => {
         </div>
       )}
 
+      {authBlocked ? (
+        <AuthRequiredState
+          authDisabled={authDisabledError}
+          onRetry={loadSummary}
+          description={
+            authDisabledError
+              ? 'Authentication is currently disabled on this environment. Security report exports and compliance previews are protected.'
+              : 'Sign in to preview vulnerability inventories and generate executive PDF, CSV, and JSON compliance exports.'
+          }
+        />
+      ) : (
+      <>
       {/* 3 Main Export Action Cards */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '16px' }}>
         {/* Card 1: Downloadable PDF */}
@@ -169,16 +266,18 @@ export const ReportsView: React.FC = () => {
             <button
               className="btn-primary"
               onClick={() => handleDownloadPdf()}
+              disabled={exporting !== null}
               style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
             >
-              <Download size={14} /> Download PDF (.pdf)
+              <Download size={14} /> {exporting === 'pdf' ? 'Exporting PDF...' : 'Download PDF (.pdf)'}
             </button>
             <button
               className="btn-secondary"
               onClick={handleOpenExecutiveReport}
+              disabled={exporting !== null}
               style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', fontSize: '0.78rem' }}
             >
-              <ExternalLink size={13} /> View Printable HTML
+              <ExternalLink size={13} /> {exporting === 'html' ? 'Opening Preview...' : 'View Printable HTML'}
             </button>
           </div>
         </div>
@@ -223,9 +322,10 @@ export const ReportsView: React.FC = () => {
           <button
             className="btn-secondary"
             onClick={handleDownloadCsv}
+            disabled={exporting !== null}
             style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
           >
-            <Download size={14} /> Download CSV (.csv)
+            <Download size={14} /> {exporting === 'csv' ? 'Exporting CSV...' : 'Download CSV (.csv)'}
           </button>
         </div>
 
@@ -269,9 +369,10 @@ export const ReportsView: React.FC = () => {
           <button
             className="btn-secondary"
             onClick={handleDownloadJson}
+            disabled={exporting !== null}
             style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
           >
-            <Download size={14} /> Download JSON (.json)
+            <Download size={14} /> {exporting === 'json' ? 'Exporting JSON...' : 'Download JSON (.json)'}
           </button>
         </div>
       </div>
@@ -280,7 +381,7 @@ export const ReportsView: React.FC = () => {
       {summary && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
           <div style={{ fontSize: '0.9rem', fontWeight: 600, color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-            <Sparkles size={16} color="var(--accent-cyan)" /> Live Audit Summary (Tenant: {summary.tenant_email})
+            <ShieldCheck size={16} color="var(--accent-cyan)" /> Live Audit Summary ({summary.tenant_email})
           </div>
 
           {/* Metric KPI cards */}
@@ -343,6 +444,7 @@ export const ReportsView: React.FC = () => {
                 <p style={{ margin: 0, fontSize: '0.85rem' }}>No vulnerability findings recorded for this tenant.</p>
               </div>
             ) : (
+              <div className="table-scroll">
               <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.82rem' }}>
                 <thead>
                   <tr style={{ backgroundColor: 'rgba(255, 255, 255, 0.02)', borderBottom: '1px solid var(--border-color)' }}>
@@ -379,9 +481,12 @@ export const ReportsView: React.FC = () => {
                   ))}
                 </tbody>
               </table>
+              </div>
             )}
           </div>
         </div>
+      )}
+      </>
       )}
     </div>
   );

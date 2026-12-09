@@ -1,71 +1,105 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
-import type { User, LoginPayload, RegisterPayload, AuthContextType } from '../types/auth';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
+import type { User, AuthStatus, LoginPayload, RegisterPayload, AuthContextType } from '../types/auth';
 import { authLogin, authRegister, authLogout, authGetMe, setMemoryCsrfToken } from '../services/api';
+import { AuthSessionController, AUTH_UNAVAILABLE_MESSAGE } from './authStateMachine';
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<User | null>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [authStatus, setAuthStatus] = useState<AuthStatus>('loading');
+  const [authError, setAuthError] = useState<string | null>(null);
   const [csrfToken, setCsrfTokenState] = useState<string | null>(null);
 
-  const applyCsrfToken = useCallback((token?: string | null) => {
-    if (token) {
-      setCsrfTokenState(token);
-      setMemoryCsrfToken(token);
-    }
+  const controllerRef = useRef<AuthSessionController | null>(null);
+  const unmountTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  if (!controllerRef.current) {
+    controllerRef.current = new AuthSessionController({
+      fetchCurrentUser: ({ signal }) => authGetMe({ signal }),
+      onCsrfTokenChange: (token) => {
+        setMemoryCsrfToken(token);
+      },
+      onStateChange: (snapshot) => {
+        setAuthStatus(snapshot.status);
+        setUser(snapshot.user);
+        setCsrfTokenState(snapshot.csrfToken);
+        setAuthError(snapshot.error);
+      },
+    });
+  }
+
+  const refreshUser = useCallback(async (force = false) => {
+    await controllerRef.current!.initialize(force);
   }, []);
 
-  const refreshUser = useCallback(async () => {
-    try {
-      const currentUser = await authGetMe();
-      setUser(currentUser);
-      applyCsrfToken(currentUser.csrf_token);
-    } catch {
-      setUser(null);
-      setCsrfTokenState(null);
-      setMemoryCsrfToken(null);
-    } finally {
-      setIsLoading(false);
-    }
-  }, [applyCsrfToken]);
-
-  // Restore authenticated session on initial application load
+  // Restore authenticated session once on mount, with unmount cleanup & StrictMode deduplication
   useEffect(() => {
-    refreshUser();
-  }, [refreshUser]);
+    if (unmountTimerRef.current) {
+      clearTimeout(unmountTimerRef.current);
+      unmountTimerRef.current = null;
+    }
+
+    const controller = controllerRef.current!;
+    controller.setMounted(true);
+    controller.initialize(false);
+
+    return () => {
+      controller.setMounted(false);
+      // Defer abort by one tick so React StrictMode synchronous remount shares the single request,
+      // while genuine unmounts abort cleanly without leaking network calls.
+      unmountTimerRef.current = setTimeout(() => {
+        unmountTimerRef.current = null;
+        controller.abortActive();
+      }, 0);
+    };
+  }, []);
 
   const login = async (credentials: LoginPayload) => {
-    const response = await authLogin(credentials);
-    setUser(response);
-    applyCsrfToken(response.csrf_token);
+    try {
+      const response = await authLogin(credentials);
+      controllerRef.current!.setAuthenticatedUser(response);
+    } catch (err: unknown) {
+      const status = (err as { status?: number })?.status;
+      if (status === 503 || status === 504) {
+        controllerRef.current!.setUnavailable(AUTH_UNAVAILABLE_MESSAGE);
+      }
+      throw err;
+    }
   };
 
   const register = async (payload: RegisterPayload) => {
-    const response = await authRegister(payload);
-    setUser(response);
-    applyCsrfToken(response.csrf_token);
+    try {
+      const response = await authRegister(payload);
+      controllerRef.current!.setAuthenticatedUser(response);
+    } catch (err: unknown) {
+      const status = (err as { status?: number })?.status;
+      if (status === 503 || status === 504) {
+        controllerRef.current!.setUnavailable(AUTH_UNAVAILABLE_MESSAGE);
+      }
+      throw err;
+    }
   };
 
   const logout = async () => {
-    setIsLoading(true);
+    setAuthStatus('loading');
     try {
       await authLogout();
     } catch {
       // Ignore network errors on logout to ensure local state clears
     } finally {
-      setUser(null);
-      setCsrfTokenState(null);
-      setMemoryCsrfToken(null);
-      setIsLoading(false);
+      controllerRef.current!.clearSession();
       window.location.hash = '#/login';
     }
   };
 
   const value: AuthContextType = {
     user,
-    isLoading,
-    isAuthenticated: Boolean(user),
+    authStatus,
+    authError,
+    isLoading: authStatus === 'loading',
+    isAuthenticated: authStatus === 'authenticated' && Boolean(user),
+    authAvailable: authStatus !== 'unavailable',
     csrfToken,
     login,
     register,

@@ -1,8 +1,8 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import {
   LayoutDashboard,
   FolderLock,
-  ScanSearch,
+  GitBranch,
   AlertOctagon,
   Gauge,
   FileText,
@@ -11,6 +11,8 @@ import {
   Cloud,
   Webhook,
   Users,
+  Shield,
+  X,
 } from 'lucide-react';
 
 export type SidebarTab =
@@ -29,146 +31,134 @@ export type SidebarTab =
 interface SidebarProps {
   currentTab: SidebarTab;
   onSelectTab: (tab: SidebarTab) => void;
+  isOpen?: boolean;
+  onClose?: () => void;
 }
 
-export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab }) => {
-  return (
-    <aside className="sidebar">
-      <nav className="nav-group">
-        <div className="nav-heading">Platform</div>
-        <button
-          className={`nav-link ${currentTab === 'overview' ? 'active' : ''}`}
-          onClick={() => onSelectTab('overview')}
-          style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none' }}
-        >
-          <LayoutDashboard size={16} />
-          <span>Overview</span>
-          <span className="nav-link-badge">P1</span>
-        </button>
+interface NavItem {
+  id: SidebarTab;
+  label: string;
+  icon: React.ReactNode;
+}
 
-        <button
-          className={`nav-link ${currentTab === 'projects' ? 'active' : ''}`}
-          onClick={() => onSelectTab('projects')}
-          style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none' }}
-        >
-          <FolderLock size={16} />
-          <span>Projects & Scans</span>
-          <span className="nav-link-badge" style={{ color: 'var(--accent-cyan)', borderColor: 'rgba(6, 182, 212, 0.4)' }}>P2 Active</span>
-        </button>
+const PLATFORM_ITEMS: NavItem[] = [
+  { id: 'overview', label: 'Overview', icon: <LayoutDashboard size={16} /> },
+  { id: 'projects', label: 'Projects & Scans', icon: <FolderLock size={16} /> },
+];
 
-        <div className="nav-heading" style={{ marginTop: '16px' }}>
-          Security Modules
-        </div>
+const SECURITY_ITEMS: NavItem[] = [
+  { id: 'findings', label: 'Findings', icon: <AlertOctagon size={16} /> },
+  { id: 'analytics', label: 'Risk Analytics', icon: <Gauge size={16} /> },
+  { id: 'repositories', label: 'Repository Security', icon: <GitBranch size={16} /> },
+  { id: 'api-security', label: 'API Security', icon: <Code2 size={16} /> },
+  { id: 'cloud-security', label: 'Cloud Security', icon: <Cloud size={16} /> },
+];
 
-        <button
-          className={`nav-link ${currentTab === 'findings' ? 'active' : ''}`}
-          onClick={() => onSelectTab('findings')}
-          style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none' }}
-        >
-          <AlertOctagon size={16} />
-          <span>Findings Hub</span>
-          <span className="nav-link-badge" style={{ color: 'var(--accent-cyan)', borderColor: 'rgba(6, 182, 212, 0.4)' }}>P4 Active</span>
-        </button>
+const MANAGEMENT_ITEMS: NavItem[] = [
+  { id: 'reports', label: 'Reports', icon: <FileText size={16} /> },
+  { id: 'integrations', label: 'Integrations', icon: <Webhook size={16} /> },
+  { id: 'workspaces', label: 'Workspaces', icon: <Users size={16} /> },
+  { id: 'settings', label: 'Settings', icon: <SlidersHorizontal size={16} /> },
+];
 
-        <button
-          className={`nav-link ${currentTab === 'analytics' ? 'active' : ''}`}
-          onClick={() => onSelectTab('analytics')}
-          style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none' }}
-        >
-          <Gauge size={16} />
-          <span>Risk Analytics</span>
-          <span className="nav-link-badge" style={{ color: 'var(--accent-cyan)', borderColor: 'rgba(6, 182, 212, 0.4)' }}>P5 Active</span>
-        </button>
+export const Sidebar: React.FC<SidebarProps> = ({
+  currentTab,
+  onSelectTab,
+  isOpen = false,
+  onClose,
+}) => {
+  useEffect(() => {
+    if (!isOpen || !onClose) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        onClose();
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
 
-        <button
-          className={`nav-link ${currentTab === 'repositories' ? 'active' : ''}`}
-          onClick={() => onSelectTab('repositories')}
-          style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none' }}
-        >
-          <ScanSearch size={16} />
-          <span>Repo Security</span>
-          <span className="nav-link-badge" style={{ color: 'var(--accent-cyan)', borderColor: 'rgba(6, 182, 212, 0.4)' }}>P6 Active</span>
-        </button>
+  const handleSelect = (tab: SidebarTab) => {
+    onSelectTab(tab);
+    onClose?.();
+  };
 
-        <button
-          className={`nav-link ${currentTab === 'api-security' ? 'active' : ''}`}
-          onClick={() => onSelectTab('api-security')}
-          style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none' }}
-        >
-          <Code2 size={16} />
-          <span>API Security</span>
-          <span className="nav-link-badge" style={{ color: 'var(--accent-cyan)', borderColor: 'rgba(6, 182, 212, 0.4)' }}>P7 Active</span>
-        </button>
-
-        <button
-          className={`nav-link ${currentTab === 'cloud-security' ? 'active' : ''}`}
-          onClick={() => onSelectTab('cloud-security')}
-          style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none' }}
-        >
-          <Cloud size={16} />
-          <span>Cloud Security</span>
-          <span className="nav-link-badge" style={{ color: 'var(--accent-cyan)', borderColor: 'rgba(6, 182, 212, 0.4)' }}>P8 Active</span>
-        </button>
-
-        <button
-          className={`nav-link ${currentTab === 'reports' ? 'active' : ''}`}
-          onClick={() => onSelectTab('reports')}
-          style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none' }}
-        >
-          <FileText size={16} />
-          <span>Reports & Export</span>
-          <span className="nav-link-badge" style={{ color: 'var(--accent-cyan)', borderColor: 'rgba(6, 182, 212, 0.4)' }}>P9 Active</span>
-        </button>
-
-        <div className="nav-heading" style={{ marginTop: '16px' }}>
-          Configuration
-        </div>
-
-        <button
-          className={`nav-link ${currentTab === 'settings' ? 'active' : ''}`}
-          onClick={() => onSelectTab('settings')}
-          style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none' }}
-        >
-          <SlidersHorizontal size={16} />
-          <span>Settings</span>
-          <span className="nav-link-badge" style={{ color: 'var(--accent-cyan)', borderColor: 'rgba(6, 182, 212, 0.4)' }}>P10 Active</span>
-        </button>
-
-        <button
-          className={`nav-link ${currentTab === 'integrations' ? 'active' : ''}`}
-          onClick={() => onSelectTab('integrations')}
-          style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none' }}
-        >
-          <Webhook size={16} />
-          <span>Integrations & SIEM</span>
-          <span className="nav-link-badge" style={{ color: 'var(--accent-cyan)', borderColor: 'rgba(6, 182, 212, 0.4)' }}>P11 Active</span>
-        </button>
-
-        <button
-          className={`nav-link ${currentTab === 'workspaces' ? 'active' : ''}`}
-          onClick={() => onSelectTab('workspaces')}
-          style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none' }}
-        >
-          <Users size={16} />
-          <span>Workspaces & RBAC</span>
-          <span className="nav-link-badge" style={{ color: 'var(--accent-cyan)', borderColor: 'rgba(6, 182, 212, 0.4)' }}>P12 Active</span>
-        </button>
-      </nav>
-
-      <div
-        style={{
-          padding: '16px 20px',
-          borderTop: '1px solid var(--border-subtle)',
-          fontSize: '0.72rem',
-          color: 'var(--text-muted)',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '4px',
-        }}
-      >
-        <span style={{ fontWeight: 600, color: 'var(--text-secondary)' }}>Sentriq Platform</span>
-        <span>Phase 2: Website Security Scanner</span>
+  const renderGroup = (heading: string, items: NavItem[], marginTop = 0) => (
+    <>
+      <div className="nav-heading" style={marginTop ? { marginTop: `${marginTop}px` } : undefined}>
+        {heading}
       </div>
-    </aside>
+      {items.map((item) => {
+        const isActive = currentTab === item.id;
+        return (
+          <button
+            key={item.id}
+            type="button"
+            className={`nav-link ${isActive ? 'active' : ''}`}
+            aria-current={isActive ? 'page' : undefined}
+            onClick={() => handleSelect(item.id)}
+          >
+            {item.icon}
+            <span>{item.label}</span>
+          </button>
+        );
+      })}
+    </>
+  );
+
+  return (
+    <>
+      <div
+        className={`sidebar-backdrop ${isOpen ? 'open' : ''}`}
+        onClick={onClose}
+        aria-hidden="true"
+      />
+      <aside
+        className={`sidebar ${isOpen ? 'open' : ''}`}
+        aria-label="Primary navigation"
+      >
+        <div className="sidebar-mobile-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <div className="brand-logo-badge" style={{ width: '30px', height: '30px' }}>
+              <Shield size={16} />
+            </div>
+            <span style={{ fontWeight: 700, fontSize: '0.95rem', color: 'var(--text-primary)' }}>
+              Sentriq
+            </span>
+          </div>
+          {onClose && (
+            <button
+              type="button"
+              className="btn-icon"
+              onClick={onClose}
+              aria-label="Close navigation menu"
+            >
+              <X size={16} />
+            </button>
+          )}
+        </div>
+
+        <nav className="nav-group">
+          {renderGroup('Platform', PLATFORM_ITEMS)}
+          {renderGroup('Security', SECURITY_ITEMS, 14)}
+          {renderGroup('Management', MANAGEMENT_ITEMS, 14)}
+        </nav>
+
+        <div
+          style={{
+            padding: '16px 20px',
+            borderTop: '1px solid var(--border-subtle)',
+            fontSize: '0.72rem',
+            color: 'var(--text-muted)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '3px',
+          }}
+        >
+          <span style={{ fontWeight: 600, color: 'var(--text-secondary)' }}>Sentriq</span>
+          <span>Application Security Posture</span>
+        </div>
+      </aside>
+    </>
   );
 };

@@ -39,6 +39,7 @@ export const ScanDetailView: React.FC<ScanDetailViewProps> = ({
   const [filterSeverity, setFilterSeverity] = useState<string>('all');
   const [selectedFinding, setSelectedFinding] = useState<Finding | null>(null);
   const [isRescanning, setIsRescanning] = useState<boolean>(false);
+  const [rescanError, setRescanError] = useState<string | null>(null);
 
   const statusSummary = React.useMemo(
     () => calculateFindingStatusSummary(findings),
@@ -114,11 +115,12 @@ export const ScanDetailView: React.FC<ScanDetailViewProps> = ({
   const handleRescan = async () => {
     if (!scan) return;
     setIsRescanning(true);
+    setRescanError(null);
     try {
       const newScan = await triggerScan(scan.project_id);
       navigate({ view: 'scan', scanId: newScan.id });
     } catch (err) {
-      console.error('Failed to trigger rescan:', err);
+      setRescanError(err instanceof Error ? err.message : 'Failed to start new scan.');
     } finally {
       setIsRescanning(false);
     }
@@ -350,7 +352,14 @@ export const ScanDetailView: React.FC<ScanDetailViewProps> = ({
       </div>
 
       {/* Severity Counters Grid */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: '12px' }}>
+      {rescanError && (
+        <div className="alert-banner alert-danger">
+          <AlertOctagon size={16} />
+          <span>{rescanError}</span>
+        </div>
+      )}
+
+      <div className="severity-grid-5">
         <div className="surface-card" style={{ padding: '14px', textAlign: 'center' }}>
           <span style={{ fontSize: '0.72rem', color: 'var(--accent-rose)', fontWeight: 700 }}>CRITICAL</span>
           <div style={{ fontSize: '1.6rem', fontWeight: 800, fontFamily: 'var(--font-mono)', color: '#fff', marginTop: '4px' }}>

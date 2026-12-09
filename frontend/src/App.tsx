@@ -1,9 +1,8 @@
 import React, { useEffect, useState, useCallback } from 'react';
-import { AlertOctagon, ArrowLeft, Shield } from 'lucide-react';
+import { AlertOctagon, ArrowLeft, RefreshCw, Shield } from 'lucide-react';
 import { Header } from './components/Header';
 import { Sidebar, SidebarTab } from './components/Sidebar';
-import { SystemStatusCard } from './components/SystemStatusCard';
-import { PhaseRoadmapCard } from './components/PhaseRoadmapCard';
+import { OverviewDashboard } from './components/OverviewDashboard';
 import { ProjectList } from './components/ProjectList';
 import { CreateProjectModal } from './components/CreateProjectModal';
 import { ScanDetailView } from './components/ScanDetailView';
@@ -24,17 +23,18 @@ import { ResetPasswordPage } from './components/ResetPasswordPage';
 import { VerifyEmailPage } from './components/VerifyEmailPage';
 import { UnverifiedEmailBanner } from './components/UnverifiedEmailBanner';
 import { AuthProvider, useAuth } from './context/AuthContext';
-import { fetchSystemHealth, fetchProjects } from './services/api';
+import { fetchSystemHealth, fetchProjects, isAuthStatusError } from './services/api';
 import { SystemHealth } from './types/system';
 import { Project } from './types/project';
 import { AppRoute, parseRoute, navigate } from './utils/routing';
 
 const AppContent: React.FC = () => {
-  const { user, isAuthenticated, isLoading } = useAuth();
+  const { user, authStatus, isAuthenticated, isLoading } = useAuth();
   const [health, setHealth] = useState<SystemHealth | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [latencyMs, setLatencyMs] = useState<number>(0);
   const [loadingHealth, setLoadingHealth] = useState<boolean>(true);
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(false);
 
   // Derive route state from current browser URL
   const [route, setRoute] = useState<AppRoute>(() =>
@@ -44,12 +44,16 @@ const AppContent: React.FC = () => {
   // Projects State
   const [projects, setProjects] = useState<Project[]>([]);
   const [loadingProjects, setLoadingProjects] = useState<boolean>(false);
+  const [projectsAuthBlocked, setProjectsAuthBlocked] = useState<boolean>(false);
+  const [projectsAuthDisabled, setProjectsAuthDisabled] = useState<boolean>(false);
+  const [projectsError, setProjectsError] = useState<string | null>(null);
   const [isCreateModalOpen, setIsCreateModalOpen] = useState<boolean>(false);
 
   // Sync route on hashchange (browser forward, back, or direct URL edits)
   useEffect(() => {
     const onHashChange = () => {
       setRoute(parseRoute(window.location.hash, window.location.pathname));
+      setSidebarOpen(false);
     };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
@@ -65,35 +69,72 @@ const AppContent: React.FC = () => {
   }, []);
 
   const loadProjects = useCallback(async () => {
+    if (authStatus === 'loading') {
+      return;
+    }
+
+    if (authStatus === 'unauthenticated' || authStatus === 'unavailable') {
+      setProjects([]);
+      setProjectsError(null);
+      setProjectsAuthBlocked(true);
+      setProjectsAuthDisabled(authStatus === 'unavailable');
+      setLoadingProjects(false);
+      return;
+    }
+
     setLoadingProjects(true);
+    setProjectsError(null);
+    setProjectsAuthBlocked(false);
+    setProjectsAuthDisabled(false);
     try {
       const data = await fetchProjects();
       setProjects(data);
-    } catch (err) {
-      console.error('Failed to load projects:', err);
+    } catch (err: unknown) {
+      const status = (err as { status?: number })?.status;
+      if (isAuthStatusError(err)) {
+        setProjects([]);
+        setProjectsAuthBlocked(true);
+        setProjectsAuthDisabled(status === 503);
+      } else {
+        setProjectsError(err instanceof Error ? err.message : 'Failed to load projects.');
+      }
     } finally {
       setLoadingProjects(false);
     }
-  }, []);
+  }, [authStatus]);
 
   useEffect(() => {
     loadHealth();
-    loadProjects();
-  }, [loadHealth, loadProjects]);
+  }, [loadHealth]);
 
-  // Loading state while restoring session
+  useEffect(() => {
+    loadProjects();
+  }, [loadProjects]);
+
+  // Bounded loading screen while restoring initial session
   if (isLoading) {
     return (
       <div
+        role="status"
+        aria-live="polite"
         style={{
           display: 'flex',
           minHeight: '100vh',
           alignItems: 'center',
           justifyContent: 'center',
-          backgroundColor: 'var(--bg-canvas, #090d16)',
+          backgroundColor: 'var(--bg-canvas, #080c14)',
+          padding: '20px',
         }}
       >
-        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '16px' }}>
+        <div
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            gap: '14px',
+            textAlign: 'center',
+          }}
+        >
           <div
             className="brand-logo-badge"
             style={{
@@ -103,14 +144,16 @@ const AppContent: React.FC = () => {
               alignItems: 'center',
               justifyContent: 'center',
               borderRadius: '12px',
-              backgroundColor: 'var(--accent-cyan-subtle, rgba(6, 182, 212, 0.15))',
-              color: 'var(--accent-cyan, #06b6d4)',
             }}
           >
-            <Shield size={28} />
+            <Shield size={26} />
           </div>
-          <div style={{ fontSize: '0.88rem', color: 'var(--text-muted, #94a3b8)' }}>
-            Authenticating session...
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--text-primary, #f1f5f9)', fontSize: '0.94rem', fontWeight: 600 }}>
+            <RefreshCw size={15} className="spin" color="var(--accent-cyan, #06b6d4)" />
+            <span>Checking session status...</span>
+          </div>
+          <div style={{ fontSize: '0.78rem', color: 'var(--text-muted, #64748b)' }}>
+            Verifying your Sentriq workspace session
           </div>
         </div>
       </div>
@@ -188,9 +231,20 @@ const AppContent: React.FC = () => {
 
   return (
     <div className="app-container">
-      <Sidebar currentTab={currentTab} onSelectTab={handleSelectTab} />
+      <Sidebar
+        currentTab={currentTab}
+        onSelectTab={handleSelectTab}
+        isOpen={sidebarOpen}
+        onClose={() => setSidebarOpen(false)}
+      />
       <div className="main-content">
-        <Header health={health} loading={loadingHealth} onRefresh={loadHealth} />
+        <Header
+          health={health}
+          loading={loadingHealth}
+          onRefresh={loadHealth}
+          sidebarOpen={sidebarOpen}
+          onToggleSidebar={() => setSidebarOpen((open) => !open)}
+        />
 
         {isAuthenticated && user && user.is_verified === false && (
           <UnverifiedEmailBanner email={user.email} />
@@ -254,43 +308,28 @@ const AppContent: React.FC = () => {
               onProjectUpdated={loadProjects}
             />
           ) : route.view === 'overview' ? (
-            <>
-              {/* Platform Overview Hero */}
-              <section className="hero-card">
-                <div>
-                  <h1 className="hero-title">Sentriq Security Intelligence</h1>
-                  <p className="hero-subtitle">
-                    Automated, defensive application security posture management. Engineered with free and open-source tools
-                    for reliable cloud and local deployment.
-                  </p>
-                </div>
-                <div style={{ textAlign: 'right', display: 'flex', flexDirection: 'column', gap: '8px', alignItems: 'flex-end' }}>
-                  <span className="badge badge-cyan" style={{ fontSize: '0.78rem' }}>
-                    PHASE 3.3 ACTIVE
-                  </span>
-                  <button
-                    className="btn-primary"
-                    onClick={() => {
-                      navigate({ view: 'projects' });
-                      setIsCreateModalOpen(true);
-                    }}
-                    style={{ fontSize: '0.8rem', padding: '6px 12px' }}
-                  >
-                    Assess Website
-                  </button>
-                </div>
-              </section>
-
-              {/* Real-time System Diagnostics and Roadmap Grid */}
-              <div className="grid-two-column">
-                <SystemStatusCard health={health} error={error} latencyMs={latencyMs} />
-                <PhaseRoadmapCard />
-              </div>
-            </>
+            <OverviewDashboard
+              health={health}
+              healthError={error}
+              latencyMs={latencyMs}
+              projects={projects}
+              loadingProjects={loadingProjects}
+              onRefreshProjects={loadProjects}
+              onOpenCreateProject={() => setIsCreateModalOpen(true)}
+              onSelectProject={handleSelectProject}
+              onSelectScan={handleSelectScan}
+              onNavigateProjects={() => navigate({ view: 'projects' })}
+              onNavigateFindings={() => navigate({ view: 'findings' })}
+              onNavigateAnalytics={() => navigate({ view: 'analytics' })}
+            />
           ) : (
             <ProjectList
               projects={projects}
               loading={loadingProjects}
+              authBlocked={projectsAuthBlocked}
+              authDisabled={projectsAuthDisabled}
+              error={projectsError}
+              onRetry={loadProjects}
               onOpenCreateModal={() => setIsCreateModalOpen(true)}
               onSelectScan={handleSelectScan}
               onSelectProject={handleSelectProject}

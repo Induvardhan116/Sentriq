@@ -34,6 +34,7 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isTriggering, setIsTriggering] = useState(false);
+  const [scanError, setScanError] = useState<string | null>(null);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
 
@@ -57,12 +58,13 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
   const handleStartScan = async () => {
     if (!project) return;
     setIsTriggering(true);
+    setScanError(null);
     try {
       const scan = await triggerScan(project.id);
       onProjectUpdated();
       onSelectScan(scan.id);
     } catch (err) {
-      console.error('Failed to trigger scan:', err);
+      setScanError(err instanceof Error ? err.message : 'Failed to trigger scan.');
     } finally {
       setIsTriggering(false);
     }
@@ -178,6 +180,13 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
       </div>
 
       {/* Hero Card */}
+      {scanError && (
+        <div className="alert-banner alert-danger">
+          <AlertOctagon size={16} />
+          <span>{scanError}</span>
+        </div>
+      )}
+
       <div className="hero-card" style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: '20px' }}>
         <div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '8px' }}>

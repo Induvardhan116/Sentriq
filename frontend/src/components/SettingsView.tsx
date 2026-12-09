@@ -18,11 +18,18 @@ import {
   revokeOtherSessions,
   fetchUserPreferences,
   updateUserPreferences,
+  isAuthStatusError,
 } from '../services/api';
 import { UserProfileResponse, UserSessionItem, UserSettingsResponse } from '../types/settings';
+import { AuthRequiredState } from './AuthRequiredState';
+import { useAuth } from '../context/AuthContext';
 
 export const SettingsView: React.FC = () => {
+  const { authStatus } = useAuth();
   const [activeTab, setActiveTab] = useState<'profile' | 'security' | 'sessions' | 'preferences'>('profile');
+  const [authBlocked, setAuthBlocked] = useState(false);
+  const [authDisabledError, setAuthDisabledError] = useState(false);
+  const [confirmRevokeOthers, setConfirmRevokeOthers] = useState(false);
 
   // Profile state
   const [profile, setProfile] = useState<UserProfileResponse | null>(null);
@@ -48,16 +55,36 @@ export const SettingsView: React.FC = () => {
   const [prefsMsg, setPrefsMsg] = useState<{ text: string; isError: boolean } | null>(null);
 
   const loadProfile = useCallback(async () => {
+    if (authStatus === 'loading') return;
+    if (authStatus === 'unauthenticated' || authStatus === 'unavailable') {
+      setProfile(null);
+      setAuthBlocked(true);
+      setAuthDisabledError(authStatus === 'unavailable');
+      return;
+    }
+
     try {
+      setAuthBlocked(false);
+      setAuthDisabledError(false);
       const data = await fetchProfile();
       setProfile(data);
       setFullName(data.full_name || '');
     } catch (err) {
-      console.error('Failed to load profile:', err);
+      const status = (err as { status?: number })?.status;
+      if (isAuthStatusError(err)) {
+        setAuthBlocked(true);
+        setAuthDisabledError(status === 503);
+      } else {
+        setProfileMsg({
+          text: err instanceof Error ? err.message : 'Failed to load profile.',
+          isError: true,
+        });
+      }
     }
-  }, []);
+  }, [authStatus]);
 
   const loadSessions = useCallback(async () => {
+    if (authStatus !== 'authenticated') return;
     try {
       setLoadingSessions(true);
       const data = await fetchActiveSessions();
@@ -67,16 +94,17 @@ export const SettingsView: React.FC = () => {
     } finally {
       setLoadingSessions(false);
     }
-  }, []);
+  }, [authStatus]);
 
   const loadPreferences = useCallback(async () => {
+    if (authStatus !== 'authenticated') return;
     try {
       const data = await fetchUserPreferences();
       setPreferences(data);
     } catch (err) {
       console.error('Failed to load user preferences:', err);
     }
-  }, []);
+  }, [authStatus]);
 
   useEffect(() => {
     loadProfile();
@@ -171,7 +199,6 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleRevokeSession = async (sessionId: string) => {
-    if (!window.confirm('Are you sure you want to revoke this session?')) return;
     try {
       await revokeSession(sessionId);
       setSessions((prev) => prev.filter((s) => s.id !== sessionId));
@@ -185,10 +212,10 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleRevokeOtherSessions = async () => {
-    if (!window.confirm('Are you sure you want to sign out of all other devices?')) return;
     try {
       const res = await revokeOtherSessions();
       setSessions((prev) => prev.filter((s) => s.is_current));
+      setConfirmRevokeOthers(false);
       setSessionMsg({
         text: `Successfully revoked ${res.revoked_count} other active session(s).`,
         isError: false,
@@ -209,17 +236,30 @@ export const SettingsView: React.FC = () => {
           <h1 style={{ fontSize: '1.4rem', fontWeight: 700, color: 'var(--text-primary)', margin: 0 }}>
             Account Settings & Sessions
           </h1>
-          <span className="badge badge-cyan" style={{ fontSize: '0.72rem' }}>
-            Phase 10 Active
-          </span>
         </div>
         <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', margin: '4px 0 0' }}>
           Manage your personal profile, security credentials, and active device sessions.
         </p>
       </div>
 
+      {authBlocked ? (
+        <AuthRequiredState
+          authDisabled={authDisabledError}
+          onRetry={() => {
+            loadProfile();
+            loadSessions();
+            loadPreferences();
+          }}
+          description={
+            authDisabledError
+              ? 'Authentication is currently disabled on this environment. Profile, password, and active session controls are unavailable.'
+              : 'Sign in to manage your account profile, password security, active sessions, and alert preferences.'
+          }
+        />
+      ) : (
+      <>
       {/* Tabs Row */}
-      <div style={{ display: 'flex', gap: '8px', borderBottom: '1px solid var(--border-color)', paddingBottom: '8px' }}>
+      <div className="tab-bar">
         <button
           className={`btn-tab ${activeTab === 'profile' ? 'active' : ''}`}
           onClick={() => setActiveTab('profile')}
@@ -485,13 +525,35 @@ export const SettingsView: React.FC = () => {
                 <RefreshCw size={13} className={loadingSessions ? 'spin' : ''} /> Refresh
               </button>
               {sessions.length > 1 && (
-                <button
-                  className="btn-secondary"
-                  onClick={handleRevokeOtherSessions}
-                  style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.78rem', padding: '4px 10px', color: 'var(--accent-rose)' }}
-                >
-                  <LogOut size={13} /> Sign Out All Other Devices
-                </button>
+                confirmRevokeOthers ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn-danger"
+                      onClick={handleRevokeOtherSessions}
+                      style={{ fontSize: '0.76rem', padding: '4px 10px' }}
+                    >
+                      Confirm Sign Out Others
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => setConfirmRevokeOthers(false)}
+                      style={{ fontSize: '0.76rem', padding: '4px 10px' }}
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => setConfirmRevokeOthers(true)}
+                    style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.78rem', padding: '4px 10px', color: 'var(--accent-rose)' }}
+                  >
+                    <LogOut size={13} /> Sign Out All Other Devices
+                  </button>
+                )
               )}
             </div>
           </div>
@@ -592,7 +654,7 @@ export const SettingsView: React.FC = () => {
               <h4 style={{ fontSize: '0.88rem', fontWeight: 600, color: 'var(--accent-cyan)', margin: '0 0 10px 0' }}>
                 Website & Repo Scanner Controls
               </h4>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+              <div className="form-grid-2">
                 <div>
                   <label style={{ display: 'block', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '4px' }}>
                     HTTP Timeout (seconds)
@@ -681,7 +743,7 @@ export const SettingsView: React.FC = () => {
               <h4 style={{ fontSize: '0.88rem', fontWeight: 600, color: 'var(--accent-cyan)', margin: '0 0 10px 0' }}>
                 Default Cadence & Account Session Policy
               </h4>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+              <div className="form-grid-2">
                 <div>
                   <label style={{ display: 'block', fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '4px' }}>
                     Default Scheduled Cadence
@@ -721,6 +783,8 @@ export const SettingsView: React.FC = () => {
             </div>
           </form>
         </div>
+      )}
+      </>
       )}
     </div>
   );

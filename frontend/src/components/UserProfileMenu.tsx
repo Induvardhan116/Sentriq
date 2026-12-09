@@ -1,9 +1,10 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { LogOut, ShieldAlert, ChevronDown } from 'lucide-react';
+import { LogOut, ShieldAlert, ChevronDown, Settings, Lock } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { navigate } from '../utils/routing';
 
 export const UserProfileMenu: React.FC = () => {
-  const { user, isAuthenticated, logout } = useAuth();
+  const { user, isAuthenticated, authAvailable, logout } = useAuth();
   const [open, setOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
 
@@ -18,6 +19,20 @@ export const UserProfileMenu: React.FC = () => {
   }, []);
 
   if (!isAuthenticated || !user) {
+    if (!authAvailable) {
+      return (
+        <a
+          href="#/login"
+          className="badge badge-amber"
+          title="Authentication is currently disabled on this deployment"
+          style={{ textDecoration: 'none', padding: '5px 10px' }}
+        >
+          <Lock size={12} />
+          <span>Auth Disabled</span>
+        </a>
+      );
+    }
+
     return (
       <a
         href="#/login"
@@ -34,7 +49,11 @@ export const UserProfileMenu: React.FC = () => {
   return (
     <div style={{ position: 'relative' }} ref={menuRef}>
       <button
+        type="button"
         onClick={() => setOpen(!open)}
+        aria-expanded={open}
+        aria-haspopup="menu"
+        aria-label="Account menu"
         className="btn-secondary"
         style={{
           display: 'flex',
@@ -127,8 +146,40 @@ export const UserProfileMenu: React.FC = () => {
             )}
           </div>
 
-          <div style={{ padding: '6px' }}>
+          <div style={{ padding: '6px', display: 'flex', flexDirection: 'column', gap: '2px' }}>
             <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                navigate({ view: 'settings' });
+              }}
+              style={{
+                width: '100%',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                padding: '8px 10px',
+                backgroundColor: 'transparent',
+                border: 'none',
+                borderRadius: '6px',
+                color: 'var(--text-primary)',
+                cursor: 'pointer',
+                fontSize: '0.8rem',
+                fontWeight: 500,
+                textAlign: 'left',
+              }}
+              onMouseEnter={(e) => {
+                e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.05)';
+              }}
+              onMouseLeave={(e) => {
+                e.currentTarget.style.backgroundColor = 'transparent';
+              }}
+            >
+              <Settings size={14} />
+              Account & Security Settings
+            </button>
+            <button
+              type="button"
               onClick={() => {
                 setOpen(false);
                 logout();

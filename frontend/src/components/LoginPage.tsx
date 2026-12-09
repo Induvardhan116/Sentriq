@@ -1,10 +1,13 @@
 import React, { useState, useEffect } from 'react';
-import { Shield, Lock, Mail, AlertCircle, ArrowRight, Github } from 'lucide-react';
+import { Shield, Lock, Mail, AlertCircle, ArrowRight, Github, RefreshCw, Home } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { apiUrl } from '../services/api';
+import { AUTH_UNAVAILABLE_MESSAGE } from '../context/authStateMachine';
 
 export const LoginPage: React.FC = () => {
-  const { login, isAuthenticated } = useAuth();
+  const { login, isAuthenticated, authStatus, refreshUser } = useAuth();
+  const authAvailable = authStatus !== 'unavailable';
+  const [retryingAuth, setRetryingAuth] = useState(false);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -114,6 +117,44 @@ export const LoginPage: React.FC = () => {
             Application Security Intelligence Platform
           </p>
         </div>
+
+        {!authAvailable && (
+          <div className="alert-banner alert-warning" style={{ marginBottom: '18px', flexDirection: 'column', alignItems: 'stretch', gap: '10px' }}>
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px' }}>
+              <AlertCircle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+              <div>
+                <strong>{AUTH_UNAVAILABLE_MESSAGE}</strong> Sign-in is currently disabled or unreachable on this environment.
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={retryingAuth}
+                onClick={async () => {
+                  setRetryingAuth(true);
+                  try {
+                    await refreshUser(true);
+                  } finally {
+                    setRetryingAuth(false);
+                  }
+                }}
+                style={{ padding: '5px 10px', fontSize: '0.76rem' }}
+              >
+                <RefreshCw size={12} className={retryingAuth ? 'spin' : undefined} />
+                <span>{retryingAuth ? 'Retrying...' : 'Retry'}</span>
+              </button>
+              <a
+                href="#/overview"
+                className="btn-secondary"
+                style={{ padding: '5px 10px', fontSize: '0.76rem', textDecoration: 'none' }}
+              >
+                <Home size={12} />
+                <span>Return to Overview</span>
+              </a>
+            </div>
+          </div>
+        )}
 
         {error && (
           <div

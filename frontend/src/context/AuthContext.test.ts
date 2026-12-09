@@ -1,6 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import type { User, LoginPayload, RegisterPayload } from '../types/auth.ts';
+import {
+  AuthSessionController,
+  AUTH_UNAVAILABLE_MESSAGE,
+  type AuthSnapshot,
+} from './authStateMachine.ts';
 
 // Simulated state store mimicking AuthContext without triggering full React DOM render
 class AuthContextStateMock {
@@ -222,5 +227,195 @@ describe('AuthContext and LoginPage State Lifecycle', () => {
     assert.equal(auth.user, null, 'User must be cleared even if logout API call failed');
     assert.equal(auth.csrfToken, null, 'CSRF token must be cleared even if logout API call failed');
     assert.equal(auth.isLoading, false, 'isLoading must be reset to false even if logout API call failed');
+  });
+});
+
+describe('AuthSessionController: Initialization State Machine & Reload Safety', () => {
+  const createTrackedController = (
+    fetchFn: (opts: { signal: AbortSignal }) => Promise<User>
+  ) => {
+    const transitions: AuthSnapshot[] = [];
+    const csrfChanges: Array<string | null> = [];
+    const controller = new AuthSessionController({
+      fetchCurrentUser: fetchFn,
+      onStateChange: (snap) => transitions.push(snap),
+      onCsrfTokenChange: (tok) => csrfChanges.push(tok),
+    });
+    return { controller, transitions, csrfChanges };
+  };
+
+  it('Transitions loading -> authenticated on successful session initialization', async () => {
+    const { controller, transitions, csrfChanges } = createTrackedController(async () => ({
+      id: 'usr-1',
+      email: 'analyst@sentriq.io',
+      is_active: true,
+      is_verified: true,
+      is_superuser: false,
+      created_at: '2026-01-01T00:00:00Z',
+      csrf_token: 'csrf-123',
+    }));
+
+    assert.equal(controller.getSnapshot().status, 'loading');
+    await controller.initialize();
+
+    const snap = controller.getSnapshot();
+    assert.equal(snap.status, 'authenticated');
+    assert.equal(snap.user?.email, 'analyst@sentriq.io');
+    assert.equal(snap.csrfToken, 'csrf-123');
+    assert.equal(snap.error, null);
+    assert.equal(transitions.length, 1);
+    assert.equal(csrfChanges[0], 'csrf-123');
+  });
+
+  it('Transitions loading -> unauthenticated on HTTP 401 (missing/expired/invalid cookie)', async () => {
+    const { controller } = createTrackedController(async () => {
+      const err = new Error('No active session') as Error & { status?: number };
+      err.status = 401;
+      throw err;
+    });
+
+    await controller.initialize();
+    const snap = controller.getSnapshot();
+    assert.equal(snap.status, 'unauthenticated');
+    assert.equal(snap.user, null);
+    assert.equal(snap.csrfToken, null);
+    assert.equal(snap.error, null);
+  });
+
+  it('Transitions loading -> unauthenticated on HTTP 403 and preserves access error', async () => {
+    const { controller } = createTrackedController(async () => {
+      const err = new Error('User account is deactivated.') as Error & { status?: number };
+      err.status = 403;
+      throw err;
+    });
+
+    await controller.initialize();
+    const snap = controller.getSnapshot();
+    assert.equal(snap.status, 'unauthenticated');
+    assert.equal(snap.user, null);
+    assert.equal(snap.error, 'User account is deactivated.');
+  });
+
+  it('Transitions loading -> unavailable on HTTP 503 without treating as authenticated', async () => {
+    let calls = 0;
+    const { controller } = createTrackedController(async () => {
+      calls++;
+      const err = new Error('Auth disabled') as Error & { status?: number };
+      err.status = 503;
+      throw err;
+    });
+
+    await controller.initialize();
+    const snap = controller.getSnapshot();
+    assert.equal(calls, 1, 'Should not enter a retry loop on HTTP 503');
+    assert.equal(snap.status, 'unavailable');
+    assert.equal(snap.user, null);
+    assert.equal(snap.csrfToken, null);
+    assert.equal(snap.error, AUTH_UNAVAILABLE_MESSAGE);
+  });
+
+  it('Transitions loading -> unavailable on network timeout or offline backend error', async () => {
+    const timeoutController = createTrackedController(async () => {
+      const err = new Error('Timed out') as Error & { status?: number; isTimeout?: boolean };
+      err.status = 504;
+      err.isTimeout = true;
+      throw err;
+    });
+    await timeoutController.controller.initialize();
+    assert.equal(timeoutController.controller.getSnapshot().status, 'unavailable');
+    assert.equal(timeoutController.controller.getSnapshot().error, AUTH_UNAVAILABLE_MESSAGE);
+
+    const networkController = createTrackedController(async () => {
+      throw new TypeError('Failed to fetch');
+    });
+    await networkController.controller.initialize();
+    assert.equal(networkController.controller.getSnapshot().status, 'unavailable');
+    assert.equal(networkController.controller.getSnapshot().error, AUTH_UNAVAILABLE_MESSAGE);
+  });
+
+  it('Deduplicates concurrent mount initialization calls (StrictMode safety)', async () => {
+    let fetchCount = 0;
+    const { controller } = createTrackedController(async () => {
+      fetchCount++;
+      await new Promise((r) => setTimeout(r, 15));
+      const err = new Error('Disabled') as Error & { status?: number };
+      err.status = 503;
+      throw err;
+    });
+
+    await Promise.all([controller.initialize(false), controller.initialize(false)]);
+    assert.equal(fetchCount, 1, 'Concurrent mount initialization must deduplicate into one HTTP request');
+    assert.equal(controller.getSnapshot().status, 'unavailable');
+  });
+
+  it('Supports Retry (force=true) cleanly after unavailable -> authenticated recovery', async () => {
+    let attempt = 0;
+    const { controller } = createTrackedController(async () => {
+      attempt++;
+      if (attempt === 1) {
+        const err = new Error('Temporarily unavailable') as Error & { status?: number };
+        err.status = 503;
+        throw err;
+      }
+      return {
+        id: 'usr-recovered',
+        email: 'recovered@sentriq.io',
+        is_active: true,
+        is_verified: true,
+        is_superuser: false,
+        created_at: '2026-01-01T00:00:00Z',
+        csrf_token: 'csrf-recovered',
+      };
+    });
+
+    await controller.initialize();
+    assert.equal(controller.getSnapshot().status, 'unavailable');
+
+    await controller.initialize(true);
+    assert.equal(attempt, 2);
+    assert.equal(controller.getSnapshot().status, 'authenticated');
+    assert.equal(controller.getSnapshot().user?.email, 'recovered@sentriq.io');
+  });
+
+  it('Simulates fresh browser reload re-initializing cleanly without infinite loading', async () => {
+    // First page load: 503 unavailable
+    const load1 = createTrackedController(async () => {
+      const err = new Error('Disabled') as Error & { status?: number };
+      err.status = 503;
+      throw err;
+    });
+    await load1.controller.initialize();
+    assert.notEqual(load1.controller.getSnapshot().status, 'loading');
+    assert.equal(load1.controller.getSnapshot().status, 'unavailable');
+
+    // Browser reload creates fresh AuthSessionController instance starting in loading -> settles cleanly
+    const load2 = createTrackedController(async () => {
+      const err = new Error('No session') as Error & { status?: number };
+      err.status = 401;
+      throw err;
+    });
+    assert.equal(load2.controller.getSnapshot().status, 'loading');
+    await load2.controller.initialize();
+    assert.notEqual(load2.controller.getSnapshot().status, 'loading');
+    assert.equal(load2.controller.getSnapshot().status, 'unauthenticated');
+  });
+
+  it('Prevents state updates after unmount when request settles late', async () => {
+    const { controller, transitions } = createTrackedController(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+      return {
+        id: 'usr-late',
+        email: 'late@sentriq.io',
+        is_active: true,
+        is_verified: true,
+        is_superuser: false,
+        created_at: '2026-01-01T00:00:00Z',
+      };
+    });
+
+    const p = controller.initialize();
+    controller.setMounted(false);
+    await p;
+    assert.equal(transitions.length, 0, 'Unmounted controller must not emit React state transitions');
   });
 });

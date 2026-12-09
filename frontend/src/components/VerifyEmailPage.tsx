@@ -2,13 +2,15 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Shield, CheckCircle2, AlertCircle, ArrowRight, RefreshCw } from 'lucide-react';
 import { authConfirmEmailVerification, authRequestEmailVerification } from '../services/api';
 import { useAuth } from '../context/AuthContext';
+import { AUTH_UNAVAILABLE_MESSAGE } from '../context/authStateMachine';
 
 interface VerifyEmailPageProps {
   token?: string;
 }
 
 export const VerifyEmailPage: React.FC<VerifyEmailPageProps> = ({ token }) => {
-  const { user, refreshUser } = useAuth();
+  const { user, authStatus, refreshUser } = useAuth();
+  const authAvailable = authStatus !== 'unavailable';
   const [verifying, setVerifying] = useState<boolean>(Boolean(token));
   const [success, setSuccess] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -90,6 +92,18 @@ export const VerifyEmailPage: React.FC<VerifyEmailPageProps> = ({ token }) => {
         <h1 style={{ fontSize: '1.45rem', fontWeight: 800, color: 'var(--text-primary)', marginBottom: '8px' }}>
           Email Verification
         </h1>
+
+        {!authAvailable && (
+          <div className="alert-banner alert-warning" style={{ marginBottom: '18px', textAlign: 'left' }}>
+            <AlertCircle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+            <div>
+              <strong>{AUTH_UNAVAILABLE_MESSAGE}</strong>{' '}
+              <a href="#/overview" style={{ color: 'var(--accent-cyan)', textDecoration: 'underline' }}>
+                Return to Overview
+              </a>
+            </div>
+          </div>
+        )}
 
         {verifying ? (
           <div style={{ padding: '24px 0' }}>

@@ -22,41 +22,21 @@ export const SystemStatusCard: React.FC<SystemStatusCardProps> = ({
       <div className="card-header">
         <div className="card-title-group">
           <Server size={18} color="var(--accent-cyan)" />
-          <h2 className="card-title">Backend & Database Infrastructure</h2>
+          <h2 className="card-title">Platform Service Status</h2>
         </div>
         <span
           className={`badge ${
             !isConnected ? 'badge-rose' : isHealthy ? 'badge-emerald' : 'badge-amber'
           }`}
         >
-          {isConnected ? (isHealthy ? 'Operating Normal' : 'Degraded') : 'Service Unavailable'}
+          {isConnected ? (isHealthy ? 'Healthy' : 'Degraded') : 'Unavailable'}
         </span>
       </div>
 
-      <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-        Real-time telemetry verified via canonical health probe (
-        <code style={{ color: 'var(--accent-cyan)', fontFamily: 'var(--font-mono)' }}>
-          GET /api/system/health
-        </code>
-        ).
-      </p>
-
       {error && (
-        <div
-          style={{
-            padding: '10px 14px',
-            borderRadius: '8px',
-            backgroundColor: 'var(--accent-rose-subtle)',
-            border: '1px solid rgba(244, 63, 94, 0.3)',
-            color: 'var(--accent-rose)',
-            fontSize: '0.82rem',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '8px',
-          }}
-        >
+        <div className="alert-banner alert-danger">
           <AlertTriangle size={16} />
-          <span>Connection Probe Failed: {error}</span>
+          <span>Health check failed: {error}</span>
         </div>
       )}
 
@@ -64,16 +44,16 @@ export const SystemStatusCard: React.FC<SystemStatusCardProps> = ({
         <div className="diagnostic-item">
           <div className="diagnostic-label">
             <Server size={15} />
-            <span>FastAPI Core Server</span>
+            <span>API Service</span>
           </div>
           <div className="diagnostic-value">
             {isConnected ? (
               <span style={{ color: 'var(--accent-emerald)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <CheckCircle2 size={14} /> ACTIVE
+                <CheckCircle2 size={14} /> Connected
               </span>
             ) : (
               <span style={{ color: 'var(--accent-rose)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <XCircle size={14} /> UNREACHABLE
+                <XCircle size={14} /> Unreachable
               </span>
             )}
           </div>
@@ -82,16 +62,16 @@ export const SystemStatusCard: React.FC<SystemStatusCardProps> = ({
         <div className="diagnostic-item">
           <div className="diagnostic-label">
             <Database size={15} />
-            <span>Database Connectivity (Probe: SELECT 1)</span>
+            <span>Primary Database</span>
           </div>
           <div className="diagnostic-value">
             {isDbConnected ? (
               <span style={{ color: 'var(--accent-emerald)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <CheckCircle2 size={14} /> CONNECTED
+                <CheckCircle2 size={14} /> Connected
               </span>
             ) : (
               <span style={{ color: 'var(--accent-rose)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <XCircle size={14} /> DISCONNECTED
+                <XCircle size={14} /> Disconnected
               </span>
             )}
           </div>
@@ -100,7 +80,7 @@ export const SystemStatusCard: React.FC<SystemStatusCardProps> = ({
         <div className="diagnostic-item">
           <div className="diagnostic-label">
             <Clock size={15} />
-            <span>API Latency</span>
+            <span>Response Latency</span>
           </div>
           <div className="diagnostic-value">
             {isConnected ? `${latencyMs} ms` : '—'}
@@ -110,7 +90,7 @@ export const SystemStatusCard: React.FC<SystemStatusCardProps> = ({
         <div className="diagnostic-item">
           <div className="diagnostic-label">
             <Cpu size={15} />
-            <span>App Version & Environment</span>
+            <span>Platform Release</span>
           </div>
           <div className="diagnostic-value">
             {health ? `v${health.version} (${health.environment})` : '—'}
@@ -120,7 +100,7 @@ export const SystemStatusCard: React.FC<SystemStatusCardProps> = ({
         <div className="diagnostic-item">
           <div className="diagnostic-label">
             <Clock size={15} />
-            <span>Server Verification Timestamp</span>
+            <span>Last Checked</span>
           </div>
           <div className="diagnostic-value" style={{ fontSize: '0.75rem' }}>
             {health ? new Date(health.timestamp).toLocaleTimeString() : '—'}

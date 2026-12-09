@@ -17,11 +17,15 @@ import {
   fetchApiFindings,
   deleteApiSpec,
   updateApiFindingStatus,
+  isAuthStatusError,
 } from '../services/api';
 import { ApiSpec, ApiEndpoint, ApiFinding } from '../types/apiSecurity';
 import { ImportSpecModal } from './ImportSpecModal';
+import { AuthRequiredState } from './AuthRequiredState';
+import { useAuth } from '../context/AuthContext';
 
 export const ApiSecurityView: React.FC = () => {
+  const { authStatus } = useAuth();
   const [specs, setSpecs] = useState<ApiSpec[]>([]);
   const [selectedSpecId, setSelectedSpecId] = useState<string | null>(null);
   const [endpoints, setEndpoints] = useState<ApiEndpoint[]>([]);
@@ -30,8 +34,11 @@ export const ApiSecurityView: React.FC = () => {
 
   const [loadingSpecs, setLoadingSpecs] = useState(false);
   const [loadingDetails, setLoadingDetails] = useState(false);
+  const [authBlocked, setAuthBlocked] = useState(false);
+  const [authDisabledError, setAuthDisabledError] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
+  const [confirmDeleteSpecId, setConfirmDeleteSpecId] = useState<string | null>(null);
 
   // Filters for findings
   const [severityFilter, setSeverityFilter] = useState<string>('all');
@@ -45,20 +52,37 @@ export const ApiSecurityView: React.FC = () => {
   const [triageError, setTriageError] = useState<string | null>(null);
 
   const loadSpecs = useCallback(async () => {
+    if (authStatus === 'loading') return;
+    if (authStatus === 'unauthenticated' || authStatus === 'unavailable') {
+      setSpecs([]);
+      setAuthBlocked(true);
+      setAuthDisabledError(authStatus === 'unavailable');
+      setLoadingSpecs(false);
+      return;
+    }
+
     try {
       setLoadingSpecs(true);
       setError(null);
+      setAuthBlocked(false);
+      setAuthDisabledError(false);
       const data = await fetchApiSpecs();
       setSpecs(data);
       if (data.length > 0 && !selectedSpecId) {
         setSelectedSpecId(data[0].id);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to fetch API specifications');
+      const status = (err as { status?: number })?.status;
+      if (isAuthStatusError(err)) {
+        setAuthBlocked(true);
+        setAuthDisabledError(status === 503);
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to fetch API specifications');
+      }
     } finally {
       setLoadingSpecs(false);
     }
-  }, [selectedSpecId]);
+  }, [selectedSpecId, authStatus]);
 
   const loadSpecDetails = useCallback(async (specId: string) => {
     try {
@@ -90,15 +114,15 @@ export const ApiSecurityView: React.FC = () => {
   }, [selectedSpecId, loadSpecDetails]);
 
   const handleDeleteSpec = async (specId: string) => {
-    if (!window.confirm('Are you sure you want to delete this API specification?')) return;
     try {
       await deleteApiSpec(specId);
       setSpecs((prev) => prev.filter((s) => s.id !== specId));
       if (selectedSpecId === specId) {
         setSelectedSpecId(specs.find((s) => s.id !== specId)?.id || null);
       }
+      setConfirmDeleteSpecId(null);
     } catch (err) {
-      alert(err instanceof Error ? err.message : 'Failed to delete API specification');
+      setError(err instanceof Error ? err.message : 'Failed to delete API specification');
     }
   };
 
@@ -175,9 +199,6 @@ export const ApiSecurityView: React.FC = () => {
             <h1 style={{ fontSize: '1.4rem', fontWeight: 700, color: 'var(--text-primary)', margin: 0 }}>
               API Security Assessment
             </h1>
-            <span className="badge badge-cyan" style={{ fontSize: '0.72rem' }}>
-              Phase 7 Active
-            </span>
           </div>
           <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', margin: '4px 0 0' }}>
             Autonomous OpenAPI 3.0 & Swagger schema analysis, route discovery, and OWASP API Top 10 vulnerability detection.
@@ -209,8 +230,19 @@ export const ApiSecurityView: React.FC = () => {
         </div>
       )}
 
-      {/* Main Grid: Spec List (Left) + Detailed Inspector (Right) */}
-      <div style={{ display: 'grid', gridTemplateColumns: '320px 1fr', gap: '20px' }}>
+      {authBlocked ? (
+        <AuthRequiredState
+          authDisabled={authDisabledError}
+          onRetry={loadSpecs}
+          description={
+            authDisabledError
+              ? 'Authentication is currently disabled on this environment. Imported API schemas and OWASP findings are protected.'
+              : 'Sign in to import OpenAPI specifications, inspect API routes, and review OWASP API Top 10 findings.'
+          }
+        />
+      ) : (
+      /* Main Grid: Spec List (Left) + Detailed Inspector (Right) */
+      <div className="split-layout">
         {/* Left Column: Spec Selector */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
           <div style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
@@ -321,14 +353,37 @@ export const ApiSecurityView: React.FC = () => {
                     )}
                   </div>
 
-                  <button
-                    className="btn-icon"
-                    onClick={() => handleDeleteSpec(selectedSpec.id)}
-                    title="Delete specification"
-                    style={{ color: 'var(--text-muted)' }}
-                  >
-                    <Trash2 size={16} />
-                  </button>
+                  {confirmDeleteSpecId === selectedSpec.id ? (
+                    <div style={{ display: 'flex', gap: '6px' }}>
+                      <button
+                        type="button"
+                        className="btn-danger"
+                        onClick={() => handleDeleteSpec(selectedSpec.id)}
+                        style={{ padding: '4px 10px', fontSize: '0.74rem' }}
+                      >
+                        Confirm Delete
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => setConfirmDeleteSpecId(null)}
+                        style={{ padding: '4px 10px', fontSize: '0.74rem' }}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-icon"
+                      onClick={() => setConfirmDeleteSpecId(selectedSpec.id)}
+                      title="Delete specification"
+                      aria-label={`Delete ${selectedSpec.title}`}
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      <Trash2 size={16} />
+                    </button>
+                  )}
                 </div>
 
                 {/* Score & Metrics Row */}
@@ -547,7 +602,7 @@ export const ApiSecurityView: React.FC = () => {
 
               {/* Tab 2: Endpoints Inventory */}
               {activeTab === 'endpoints' && (
-                <div className="surface-card" style={{ padding: 0, overflow: 'hidden' }}>
+                <div className="surface-card table-scroll" style={{ padding: 0 }}>
                   <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.82rem' }}>
                     <thead>
                       <tr style={{ borderBottom: '1px solid var(--border-color)', backgroundColor: 'rgba(255, 255, 255, 0.02)' }}>
@@ -604,6 +659,7 @@ export const ApiSecurityView: React.FC = () => {
           )}
         </div>
       </div>
+      )}
 
       {/* Triage Modal */}
       {triageFindingId && (

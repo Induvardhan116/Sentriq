@@ -17,6 +17,7 @@ import {
   updateWorkspaceMemberRole,
   removeWorkspaceMember,
   fetchWorkspaceAuditLogs,
+  isAuthStatusError,
 } from '../services/api';
 import {
   Workspace,
@@ -24,8 +25,11 @@ import {
   WorkspaceAuditLog,
   WorkspaceRole,
 } from '../types/workspace';
+import { AuthRequiredState } from './AuthRequiredState';
+import { useAuth } from '../context/AuthContext';
 
 export const WorkspacesView: React.FC = () => {
+  const { authStatus } = useAuth();
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null);
   const [members, setMembers] = useState<WorkspaceMember[]>([]);
@@ -34,7 +38,10 @@ export const WorkspacesView: React.FC = () => {
 
   const [loadingWorkspaces, setLoadingWorkspaces] = useState(false);
   const [loadingDetails, setLoadingDetails] = useState(false);
+  const [authBlocked, setAuthBlocked] = useState(false);
+  const [authDisabledError, setAuthDisabledError] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirmRemoveUserId, setConfirmRemoveUserId] = useState<string | null>(null);
 
   // Modals
   const [isCreateWsOpen, setIsCreateWsOpen] = useState(false);
@@ -47,20 +54,37 @@ export const WorkspacesView: React.FC = () => {
   const [submittingInvite, setSubmittingInvite] = useState(false);
 
   const loadWorkspaces = useCallback(async () => {
+    if (authStatus === 'loading') return;
+    if (authStatus === 'unauthenticated' || authStatus === 'unavailable') {
+      setWorkspaces([]);
+      setAuthBlocked(true);
+      setAuthDisabledError(authStatus === 'unavailable');
+      setLoadingWorkspaces(false);
+      return;
+    }
+
     try {
       setLoadingWorkspaces(true);
       setError(null);
+      setAuthBlocked(false);
+      setAuthDisabledError(false);
       const data = await fetchWorkspaces();
       setWorkspaces(data);
       if (data.length > 0 && !selectedWorkspaceId) {
         setSelectedWorkspaceId(data[0].id);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to fetch workspaces');
+      const status = (err as { status?: number })?.status;
+      if (isAuthStatusError(err)) {
+        setAuthBlocked(true);
+        setAuthDisabledError(status === 503);
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to fetch workspaces');
+      }
     } finally {
       setLoadingWorkspaces(false);
     }
-  }, [selectedWorkspaceId]);
+  }, [selectedWorkspaceId, authStatus]);
 
   const loadWorkspaceDetails = useCallback(async (wsId: string) => {
     try {
@@ -135,23 +159,25 @@ export const WorkspacesView: React.FC = () => {
   const handleUpdateRole = async (userId: string, newRole: WorkspaceRole) => {
     if (!selectedWorkspaceId) return;
     try {
+      setError(null);
       await updateWorkspaceMemberRole(selectedWorkspaceId, userId, newRole);
       setMembers((prev) => prev.map((m) => (m.user_id === userId ? { ...m, role: newRole } : m)));
       await loadWorkspaceDetails(selectedWorkspaceId);
     } catch (err) {
-      alert(err instanceof Error ? err.message : 'Failed to update member role');
+      setError(err instanceof Error ? err.message : 'Failed to update member role');
     }
   };
 
   const handleRemoveMember = async (userId: string) => {
     if (!selectedWorkspaceId) return;
-    if (!window.confirm('Remove this member from the organization workspace?')) return;
     try {
+      setError(null);
       await removeWorkspaceMember(selectedWorkspaceId, userId);
       setMembers((prev) => prev.filter((m) => m.user_id !== userId));
+      setConfirmRemoveUserId(null);
       await loadWorkspaceDetails(selectedWorkspaceId);
     } catch (err) {
-      alert(err instanceof Error ? err.message : 'Failed to remove member');
+      setError(err instanceof Error ? err.message : 'Failed to remove member');
     }
   };
 
@@ -179,11 +205,8 @@ export const WorkspacesView: React.FC = () => {
         <div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
             <h1 style={{ fontSize: '1.4rem', fontWeight: 700, color: 'var(--text-primary)', margin: 0 }}>
-              Enterprise Governance & Workspaces
+              Workspaces, RBAC & Audit Logs
             </h1>
-            <span className="badge badge-cyan" style={{ fontSize: '0.72rem' }}>
-              Phase 12 Active
-            </span>
           </div>
           <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', margin: '4px 0 0' }}>
             Multi-tenant organization management, Role-Based Access Control (RBAC), and immutable compliance audit logs.
@@ -215,8 +238,20 @@ export const WorkspacesView: React.FC = () => {
         </div>
       )}
 
+      {authBlocked ? (
+        <AuthRequiredState
+          authDisabled={authDisabledError}
+          onRetry={loadWorkspaces}
+          description={
+            authDisabledError
+              ? 'Authentication is currently disabled on this environment. Workspace memberships and audit logs are protected.'
+              : 'Sign in to manage organization workspaces, role permissions, and compliance audit logs.'
+          }
+        />
+      ) : (
+      <>
       {/* Main Grid: Workspaces Left + Workspace Inspector Right */}
-      <div style={{ display: 'grid', gridTemplateColumns: '320px 1fr', gap: '20px' }}>
+      <div className="split-layout">
         {/* Left: Workspaces List */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
           <div style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
@@ -334,7 +369,7 @@ export const WorkspacesView: React.FC = () => {
               </div>
 
               {/* Sub-Tabs: Members vs Audit Logs */}
-              <div style={{ display: 'flex', gap: '8px', borderBottom: '1px solid var(--border-color)', paddingBottom: '8px' }}>
+              <div className="tab-bar">
                 <button
                   className={`btn-tab ${activeTab === 'members' ? 'active' : ''}`}
                   onClick={() => setActiveTab('members')}
@@ -380,7 +415,7 @@ export const WorkspacesView: React.FC = () => {
 
               {/* Tab 1: Members Table */}
               {activeTab === 'members' && (
-                <div className="surface-card" style={{ padding: 0, overflow: 'hidden' }}>
+                <div className="surface-card table-scroll" style={{ padding: 0 }}>
                   {loadingDetails ? (
                     <div style={{ padding: '24px', textAlign: 'center', color: 'var(--text-muted)' }}>
                       Loading team roster...
@@ -441,14 +476,37 @@ export const WorkspacesView: React.FC = () => {
                           </td>
                           {isAdminOrOwner && (
                             <td style={{ padding: '10px 14px', textAlign: 'right' }}>
-                              <button
-                                className="btn-icon"
-                                onClick={() => handleRemoveMember(m.user_id)}
-                                title="Remove member"
-                                style={{ color: 'var(--text-muted)' }}
-                              >
-                                <Trash2 size={15} />
-                              </button>
+                              {confirmRemoveUserId === m.user_id ? (
+                                <span style={{ display: 'inline-flex', gap: '6px' }}>
+                                  <button
+                                    type="button"
+                                    className="btn-danger"
+                                    onClick={() => handleRemoveMember(m.user_id)}
+                                    style={{ padding: '3px 8px', fontSize: '0.72rem' }}
+                                  >
+                                    Confirm
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn-secondary"
+                                    onClick={() => setConfirmRemoveUserId(null)}
+                                    style={{ padding: '3px 8px', fontSize: '0.72rem' }}
+                                  >
+                                    Cancel
+                                  </button>
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn-icon"
+                                  onClick={() => setConfirmRemoveUserId(m.user_id)}
+                                  title="Remove member"
+                                  aria-label={`Remove ${m.email}`}
+                                  style={{ color: 'var(--text-muted)' }}
+                                >
+                                  <Trash2 size={15} />
+                                </button>
+                              )}
                             </td>
                           )}
                         </tr>
@@ -620,6 +678,8 @@ export const WorkspacesView: React.FC = () => {
             </form>
           </div>
         </div>
+      )}
+      </>
       )}
     </div>
   );

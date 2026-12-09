@@ -10,6 +10,8 @@ export interface User {
   csrf_token?: string;
 }
 
+export type AuthStatus = 'loading' | 'authenticated' | 'unauthenticated' | 'unavailable';
+
 export interface LoginPayload {
   email: string;
   password: string;
@@ -45,11 +47,14 @@ export interface AuthResponse extends User {
 
 export interface AuthContextType {
   user: User | null;
+  authStatus: AuthStatus;
+  authError: string | null;
   isLoading: boolean;
   isAuthenticated: boolean;
+  authAvailable: boolean;
   csrfToken: string | null;
   login: (credentials: LoginPayload) => Promise<void>;
   register: (payload: RegisterPayload) => Promise<void>;
   logout: () => Promise<void>;
-  refreshUser: () => Promise<void>;
+  refreshUser: (force?: boolean) => Promise<void>;
 }

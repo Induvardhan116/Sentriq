@@ -21,8 +21,10 @@ import {
   FindingsSummaryResponse,
 } from '../types/finding';
 import { Project } from '../types/project';
-import { fetchFindings, fetchFindingsSummary, fetchProjects } from '../services/api';
+import { fetchFindings, fetchFindingsSummary, fetchProjects, isAuthStatusError } from '../services/api';
 import { FindingDetailModal } from './FindingDetailModal';
+import { AuthRequiredState } from './AuthRequiredState';
+import { useAuth } from '../context/AuthContext';
 
 interface FindingsHubViewProps {
   initialFindingId?: string;
@@ -35,10 +37,13 @@ export const FindingsHubView: React.FC<FindingsHubViewProps> = ({
   onNavigateScan,
   onNavigateProject,
 }) => {
+  const { authStatus } = useAuth();
   // Findings data
   const [findings, setFindings] = useState<Finding[]>([]);
   const [total, setTotal] = useState<number>(0);
   const [loading, setLoading] = useState<boolean>(true);
+  const [authBlocked, setAuthBlocked] = useState<boolean>(false);
+  const [authDisabledError, setAuthDisabledError] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
   // Summary & Projects metadata
@@ -62,13 +67,15 @@ export const FindingsHubView: React.FC<FindingsHubViewProps> = ({
 
   // Load Projects list for filter dropdown
   useEffect(() => {
+    if (authStatus !== 'authenticated') return;
     fetchProjects()
       .then(setProjects)
       .catch((err) => console.error('Failed to load projects for findings filter:', err));
-  }, []);
+  }, [authStatus]);
 
   // Load aggregate metrics summary
   const loadSummary = useCallback(async () => {
+    if (authStatus !== 'authenticated') return;
     try {
       const data = await fetchFindingsSummary(
         projectFilter !== 'all' ? { project_id: projectFilter } : undefined
@@ -77,7 +84,7 @@ export const FindingsHubView: React.FC<FindingsHubViewProps> = ({
     } catch (err) {
       console.error('Failed to load findings summary:', err);
     }
-  }, [projectFilter]);
+  }, [projectFilter, authStatus]);
 
   useEffect(() => {
     loadSummary();
@@ -85,8 +92,20 @@ export const FindingsHubView: React.FC<FindingsHubViewProps> = ({
 
   // Load paginated findings
   const loadFindings = useCallback(async () => {
+    if (authStatus === 'loading') return;
+    if (authStatus === 'unauthenticated' || authStatus === 'unavailable') {
+      setFindings([]);
+      setTotal(0);
+      setAuthBlocked(true);
+      setAuthDisabledError(authStatus === 'unavailable');
+      setLoading(false);
+      return;
+    }
+
     setLoading(true);
     setError(null);
+    setAuthBlocked(false);
+    setAuthDisabledError(false);
     try {
       const offset = (page - 1) * limit;
       const res = await fetchFindings({
@@ -110,12 +129,18 @@ export const FindingsHubView: React.FC<FindingsHubViewProps> = ({
         }
       }
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to retrieve findings';
-      setError(msg);
+      const status = (err as { status?: number })?.status;
+      if (isAuthStatusError(err)) {
+        setAuthBlocked(true);
+        setAuthDisabledError(status === 503);
+      } else {
+        const msg = err instanceof Error ? err.message : 'Failed to retrieve findings';
+        setError(msg);
+      }
     } finally {
       setLoading(false);
     }
-  }, [projectFilter, severityFilter, statusFilter, search, sortBy, sortOrder, page, limit, initialFindingId]);
+  }, [projectFilter, severityFilter, statusFilter, search, sortBy, sortOrder, page, limit, initialFindingId, authStatus]);
 
   useEffect(() => {
     loadFindings();
@@ -197,9 +222,6 @@ export const FindingsHubView: React.FC<FindingsHubViewProps> = ({
           </div>
         </div>
         <div style={{ textAlign: 'right', display: 'flex', flexDirection: 'column', gap: '8px', alignItems: 'flex-end' }}>
-          <span className="badge badge-cyan" style={{ fontSize: '0.78rem' }}>
-            PHASE 4 ACTIVE
-          </span>
           <button
             className="btn-secondary"
             onClick={() => {
@@ -578,6 +600,20 @@ export const FindingsHubView: React.FC<FindingsHubViewProps> = ({
       )}
 
       {/* Findings Table Card */}
+      {authBlocked ? (
+        <AuthRequiredState
+          authDisabled={authDisabledError}
+          onRetry={() => {
+            loadSummary();
+            loadFindings();
+          }}
+          description={
+            authDisabledError
+              ? 'Authentication is currently disabled on this environment. Vulnerability findings and triage history are protected.'
+              : 'Sign in to inspect, filter, and triage security findings across your monitored assets.'
+          }
+        />
+      ) : (
       <div className="surface-card" style={{ padding: '0', overflow: 'hidden' }}>
         {loading ? (
           <div style={{ padding: '60px 20px', textAlign: 'center', color: 'var(--text-muted)' }}>
@@ -839,6 +875,7 @@ export const FindingsHubView: React.FC<FindingsHubViewProps> = ({
           </div>
         )}
       </div>
+      )}
 
       {/* Finding Detail Modal with OCC and Audit History */}
       {activeFinding && (

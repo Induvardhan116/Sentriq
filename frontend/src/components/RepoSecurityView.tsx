@@ -1,15 +1,15 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import {
   ScanSearch,
-  Key,
-  Code2,
-  Package,
   Plus,
   RefreshCw,
   Trash2,
   Play,
   X,
   FileCode,
+  Upload,
+  AlertTriangle,
+  ShieldCheck,
 } from 'lucide-react';
 import {
   Repository,
@@ -22,12 +22,18 @@ import {
   triggerRepoScan,
   fetchRepoFindings,
   updateRepoFindingStatus,
+  isAuthStatusError,
 } from '../services/api';
 import { ConnectRepoModal } from './ConnectRepoModal';
+import { AuthRequiredState } from './AuthRequiredState';
+import { useAuth } from '../context/AuthContext';
 
 export const RepoSecurityView: React.FC = () => {
+  const { authStatus } = useAuth();
   const [repos, setRepos] = useState<Repository[]>([]);
   const [loading, setLoading] = useState(true);
+  const [authBlocked, setAuthBlocked] = useState(false);
+  const [authDisabledError, setAuthDisabledError] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Modals state
@@ -37,6 +43,14 @@ export const RepoSecurityView: React.FC = () => {
   const [loadingFindings, setLoadingFindings] = useState(false);
   const [findingTypeFilter, setFindingTypeFilter] = useState<RepoScanType | 'all'>('all');
   const [scanningRepoId, setScanningRepoId] = useState<string | null>(null);
+  const [confirmDeleteRepoId, setConfirmDeleteRepoId] = useState<string | null>(null);
+
+  // Manual/uploaded code scan modal state (replaces hardcoded demo payload)
+  const [scanModalRepo, setScanModalRepo] = useState<Repository | null>(null);
+  const [scanFilesMap, setScanFilesMap] = useState<Record<string, string>>({});
+  const [manualFilePath, setManualFilePath] = useState('');
+  const [manualFileContent, setManualFileContent] = useState('');
+  const [scanModalError, setScanModalError] = useState<string | null>(null);
 
   // Triage state
   const [triageFinding, setTriageFinding] = useState<RepoFinding | null>(null);
@@ -46,18 +60,35 @@ export const RepoSecurityView: React.FC = () => {
   const [triageError, setTriageError] = useState<string | null>(null);
 
   const loadRepos = useCallback(async () => {
+    if (authStatus === 'loading') return;
+    if (authStatus === 'unauthenticated' || authStatus === 'unavailable') {
+      setRepos([]);
+      setAuthBlocked(true);
+      setAuthDisabledError(authStatus === 'unavailable');
+      setLoading(false);
+      return;
+    }
+
     setLoading(true);
     setError(null);
+    setAuthBlocked(false);
+    setAuthDisabledError(false);
     try {
       const data = await fetchRepositories();
       setRepos(data);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to retrieve repositories';
-      setError(msg);
+      const status = (err as { status?: number })?.status;
+      if (isAuthStatusError(err)) {
+        setAuthBlocked(true);
+        setAuthDisabledError(status === 503);
+      } else {
+        const msg = err instanceof Error ? err.message : 'Failed to retrieve repositories';
+        setError(msg);
+      }
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [authStatus]);
 
   useEffect(() => {
     loadRepos();
@@ -82,41 +113,83 @@ export const RepoSecurityView: React.FC = () => {
     loadFindings(repo.id);
   };
 
-  const handleRunScan = async (repo: Repository) => {
-    setScanningRepoId(repo.id);
-    try {
-      // Run security scan with standard representative files if demo, or trigger scan
-      const demoFiles: Record<string, string> = {
-        'config/aws.py': '# AWS Credentials\nAWS_KEY = "AKIAIOSFODNN7EXAMPLE"\n',
-        'api/database.py': 'def query_user(user_id):\n    # SQL concatenation pattern\n    query = f"SELECT * FROM users WHERE id = {user_id}"\n    return db.execute(query)\n',
-        'package.json': '{\n  "dependencies": {\n    "lodash": "4.17.20",\n    "axios": "1.5.0"\n  }\n}\n',
-        'requirements.txt': 'requests==2.28.0\nurllib3==1.26.17\n',
-      };
+  const handleOpenScanModal = (repo: Repository) => {
+    setScanModalRepo(repo);
+    setScanFilesMap({});
+    setManualFilePath('');
+    setManualFileContent('');
+    setScanModalError(null);
+  };
 
-      await triggerRepoScan(repo.id, demoFiles, repo.default_branch);
+  const handleUploadScanFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = e.target.files;
+    if (!fileList || fileList.length === 0) return;
+    const nextFiles: Record<string, string> = { ...scanFilesMap };
+    for (const file of Array.from(fileList)) {
+      try {
+        const text = await file.text();
+        nextFiles[file.name] = text;
+      } catch {
+        setScanModalError(`Unable to read file: ${file.name}`);
+      }
+    }
+    setScanFilesMap(nextFiles);
+    e.target.value = '';
+  };
+
+  const handleAddManualSnippet = () => {
+    if (!manualFilePath.trim() || !manualFileContent.trim()) {
+      setScanModalError('Provide both a relative file path and source content.');
+      return;
+    }
+    setScanFilesMap((prev) => ({
+      ...prev,
+      [manualFilePath.trim()]: manualFileContent,
+    }));
+    setManualFilePath('');
+    setManualFileContent('');
+    setScanModalError(null);
+  };
+
+  const handleRunScanSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!scanModalRepo) return;
+    const filesToScan = { ...scanFilesMap };
+    if (manualFilePath.trim() && manualFileContent.trim()) {
+      filesToScan[manualFilePath.trim()] = manualFileContent;
+    }
+    if (Object.keys(filesToScan).length === 0) {
+      setScanModalError('Upload at least one source or manifest file (or paste a file snippet) to analyze.');
+      return;
+    }
+
+    setScanningRepoId(scanModalRepo.id);
+    setScanModalError(null);
+    try {
+      await triggerRepoScan(scanModalRepo.id, filesToScan, scanModalRepo.default_branch);
+      const finishedRepoId = scanModalRepo.id;
+      setScanModalRepo(null);
       await loadRepos();
-      if (selectedRepo?.id === repo.id) {
-        await loadFindings(repo.id);
+      if (selectedRepo?.id === finishedRepoId) {
+        await loadFindings(finishedRepoId);
       }
     } catch (err) {
-      console.error('Failed to trigger scan:', err);
+      setScanModalError(err instanceof Error ? err.message : 'Repository scan failed.');
     } finally {
       setScanningRepoId(null);
     }
   };
 
   const handleDeleteRepo = async (repoId: string) => {
-    if (!window.confirm('Are you sure you want to delete this repository and all related scans?')) {
-      return;
-    }
     try {
       await deleteRepository(repoId);
       setRepos((prev) => prev.filter((r) => r.id !== repoId));
       if (selectedRepo?.id === repoId) {
         setSelectedRepo(null);
       }
+      setConfirmDeleteRepoId(null);
     } catch (err) {
-      console.error('Failed to delete repository:', err);
+      setError(err instanceof Error ? err.message : 'Failed to delete repository');
     }
   };
 
@@ -178,9 +251,6 @@ export const RepoSecurityView: React.FC = () => {
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-          <span className="badge badge-cyan" style={{ fontSize: '0.78rem' }}>
-            PHASE 6 ACTIVE
-          </span>
           <button
             className="btn-primary"
             onClick={() => setIsConnectOpen(true)}
@@ -192,42 +262,67 @@ export const RepoSecurityView: React.FC = () => {
         </div>
       </section>
 
-      {/* KPI Cards */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '12px' }}>
-        <div className="surface-card" style={{ padding: '16px' }}>
-          <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 700 }}>REPOSITORIES</div>
-          <div style={{ fontSize: '1.8rem', fontWeight: 800, fontFamily: 'var(--font-mono)', marginTop: '4px' }}>
-            {repos.length}
-          </div>
-        </div>
-        <div className="surface-card" style={{ padding: '16px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <span style={{ fontSize: '0.72rem', color: 'var(--accent-rose)', fontWeight: 700 }}>SECRET LEAKS</span>
-            <Key size={16} color="var(--accent-rose)" />
-          </div>
-          <div style={{ fontSize: '1.8rem', fontWeight: 800, fontFamily: 'var(--font-mono)', color: 'var(--accent-rose)', marginTop: '4px' }}>
-            {repos.reduce((acc, r) => acc + (r.latest_risk_score > 0 ? 1 : 0), 0)}
-          </div>
-        </div>
-        <div className="surface-card" style={{ padding: '16px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <span style={{ fontSize: '0.72rem', color: 'var(--accent-amber)', fontWeight: 700 }}>SAST VULNERABILITIES</span>
-            <Code2 size={16} color="var(--accent-amber)" />
-          </div>
-          <div style={{ fontSize: '1.8rem', fontWeight: 800, fontFamily: 'var(--font-mono)', color: 'var(--accent-amber)', marginTop: '4px' }}>
-            {repos.filter((r) => r.latest_posture_score < 75).length}
-          </div>
-        </div>
-        <div className="surface-card" style={{ padding: '16px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <span style={{ fontSize: '0.72rem', color: 'var(--accent-cyan)', fontWeight: 700 }}>SCA DEPENDENCY RISKS</span>
-            <Package size={16} color="var(--accent-cyan)" />
-          </div>
-          <div style={{ fontSize: '1.8rem', fontWeight: 800, fontFamily: 'var(--font-mono)', color: 'var(--accent-cyan)', marginTop: '4px' }}>
-            {repos.filter((r) => r.last_scanned_at !== null).length}
-          </div>
-        </div>
+      {authBlocked ? (
+        <AuthRequiredState
+          authDisabled={authDisabledError}
+          onRetry={loadRepos}
+          description={
+            authDisabledError
+              ? 'Authentication is currently disabled on this environment. Connected repositories and SAST findings are protected.'
+              : 'Sign in to connect repositories, submit source files for SAST/SCA scanning, and triage findings.'
+          }
+        />
+      ) : (
+      <>
+      <div className="alert-banner alert-info">
+        <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+        <span>
+          <strong>Upload-Based Code Analysis:</strong> Automated remote Git cloning is not enabled on this deployment. Use <strong>Analyze Files</strong> on any connected repository to upload local source files or manifests for SAST, secret detection, and dependency scanning.
+        </span>
       </div>
+
+      {/* KPI Cards */}
+      {(() => {
+        const scannedRepos = repos.filter((r) => r.last_scanned_at !== null);
+        const avgPosture =
+          scannedRepos.length > 0
+            ? Math.round(
+                scannedRepos.reduce((acc, r) => acc + r.latest_posture_score, 0) /
+                  scannedRepos.length
+              )
+            : null;
+        return (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '12px' }}>
+            <div className="surface-card" style={{ padding: '16px' }}>
+              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 700 }}>REPOSITORIES</div>
+              <div style={{ fontSize: '1.8rem', fontWeight: 800, fontFamily: 'var(--font-mono)', marginTop: '4px' }}>
+                {repos.length}
+              </div>
+            </div>
+            <div className="surface-card" style={{ padding: '16px' }}>
+              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 700 }}>SCANNED REPOSITORIES</div>
+              <div style={{ fontSize: '1.8rem', fontWeight: 800, fontFamily: 'var(--font-mono)', color: 'var(--accent-cyan)', marginTop: '4px' }}>
+                {scannedRepos.length}
+              </div>
+            </div>
+            <div className="surface-card" style={{ padding: '16px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 700 }}>AVG POSTURE SCORE</span>
+                <ShieldCheck size={16} color="var(--accent-emerald)" />
+              </div>
+              <div style={{ fontSize: '1.8rem', fontWeight: 800, fontFamily: 'var(--font-mono)', color: avgPosture !== null ? getScoreColor(avgPosture) : 'var(--text-muted)', marginTop: '4px' }}>
+                {avgPosture !== null ? `${avgPosture}/100` : '—'}
+              </div>
+            </div>
+            <div className="surface-card" style={{ padding: '16px' }}>
+              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 700 }}>INSPECTED FINDINGS</div>
+              <div style={{ fontSize: '1.8rem', fontWeight: 800, fontFamily: 'var(--font-mono)', color: 'var(--text-primary)', marginTop: '4px' }}>
+                {selectedRepo ? repoFindings.length : '—'}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Error state */}
       {error && (
@@ -333,16 +428,16 @@ export const RepoSecurityView: React.FC = () => {
                       : 'Never scanned'}
                   </span>
 
-                  <div style={{ display: 'flex', gap: '8px' }}>
+                  <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
                     <button
                       type="button"
                       className="btn-secondary"
-                      onClick={() => handleRunScan(repo)}
+                      onClick={() => handleOpenScanModal(repo)}
                       disabled={isScanning}
                       style={{ padding: '5px 10px', fontSize: '0.74rem', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
                     >
                       <Play size={12} className={isScanning ? 'spin' : ''} />
-                      <span>{isScanning ? 'Scanning...' : 'Scan'}</span>
+                      <span>{isScanning ? 'Scanning...' : 'Analyze Files'}</span>
                     </button>
 
                     <button
@@ -354,15 +449,37 @@ export const RepoSecurityView: React.FC = () => {
                       Inspect
                     </button>
 
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      onClick={() => handleDeleteRepo(repo.id)}
-                      style={{ padding: '5px 8px', color: 'var(--accent-rose)', borderColor: 'rgba(244, 63, 94, 0.3)' }}
-                      title="Delete Repository"
-                    >
-                      <Trash2 size={13} />
-                    </button>
+                    {confirmDeleteRepoId === repo.id ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn-danger"
+                          onClick={() => handleDeleteRepo(repo.id)}
+                          style={{ padding: '5px 8px', fontSize: '0.72rem' }}
+                        >
+                          Confirm
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={() => setConfirmDeleteRepoId(null)}
+                          style={{ padding: '5px 8px', fontSize: '0.72rem' }}
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => setConfirmDeleteRepoId(repo.id)}
+                        style={{ padding: '5px 8px', color: 'var(--accent-rose)', borderColor: 'rgba(244, 63, 94, 0.3)' }}
+                        title="Delete Repository"
+                        aria-label={`Delete ${repo.name}`}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>
@@ -587,6 +704,123 @@ export const RepoSecurityView: React.FC = () => {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Upload / Paste Code Scan Modal */}
+      {scanModalRepo && (
+        <div className="modal-backdrop" onClick={() => setScanModalRepo(null)}>
+          <div className="modal-container" style={{ maxWidth: '640px' }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <h2 className="modal-title">Analyze Source Files: {scanModalRepo.name}</h2>
+                <p className="modal-subtitle">
+                  Upload local source files or manifests to run SAST, secret detection, and dependency checks.
+                </p>
+              </div>
+              <button type="button" className="modal-close-btn" onClick={() => setScanModalRepo(null)} aria-label="Close modal">
+                <X size={18} />
+              </button>
+            </div>
+            <form onSubmit={handleRunScanSubmit} className="modal-form">
+              {scanModalError && (
+                <div className="alert-banner alert-danger">
+                  <AlertTriangle size={15} />
+                  <span>{scanModalError}</span>
+                </div>
+              )}
+
+              <div>
+                <label className="form-label" style={{ display: 'block', marginBottom: '6px' }}>
+                  Upload Files from Computer
+                </label>
+                <label
+                  className="btn-secondary"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }}
+                >
+                  <Upload size={14} />
+                  <span>Select Source / Manifest Files</span>
+                  <input
+                    type="file"
+                    multiple
+                    onChange={handleUploadScanFiles}
+                    style={{ display: 'none' }}
+                  />
+                </label>
+              </div>
+
+              {Object.keys(scanFilesMap).length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  <span className="form-label">Queued Files ({Object.keys(scanFilesMap).length})</span>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                    {Object.keys(scanFilesMap).map((fname) => (
+                      <span
+                        key={fname}
+                        className="badge badge-cyan"
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                      >
+                        {fname}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const copy = { ...scanFilesMap };
+                            delete copy[fname];
+                            setScanFilesMap(copy);
+                          }}
+                          style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: 0 }}
+                          aria-label={`Remove ${fname}`}
+                        >
+                          <X size={12} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="form-grid-2">
+                <div className="form-group">
+                  <label className="form-label">Or Add File Path Manually</label>
+                  <input
+                    type="text"
+                    className="form-input"
+                    placeholder="e.g. src/app.py or package.json"
+                    value={manualFilePath}
+                    onChange={(e) => setManualFilePath(e.target.value)}
+                  />
+                </div>
+                <div className="form-group" style={{ justifyContent: 'flex-end' }}>
+                  <button type="button" className="btn-secondary" onClick={handleAddManualSnippet}>
+                    Stage Snippet
+                  </button>
+                </div>
+              </div>
+
+              <div className="form-group">
+                <label className="form-label">File Content</label>
+                <textarea
+                  rows={6}
+                  className="form-input"
+                  style={{ fontFamily: 'var(--font-mono)', fontSize: '0.8rem' }}
+                  placeholder="Paste source code or manifest contents..."
+                  value={manualFileContent}
+                  onChange={(e) => setManualFileContent(e.target.value)}
+                />
+              </div>
+
+              <div className="modal-actions">
+                <button type="button" className="btn-secondary" onClick={() => setScanModalRepo(null)}>
+                  Cancel
+                </button>
+                <button type="submit" className="btn-primary" disabled={scanningRepoId === scanModalRepo.id}>
+                  <Play size={14} />
+                  <span>{scanningRepoId === scanModalRepo.id ? 'Scanning...' : 'Run Security Scan'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+      </>
       )}
     </div>
   );

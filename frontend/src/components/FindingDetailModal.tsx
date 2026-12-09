@@ -216,10 +216,7 @@ export const FindingDetailModal: React.FC<FindingDetailModalProps> = ({
 
         <div className="modal-form" style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
           {/* Metadata Grid */}
-          <div
-            className="diagnostic-list"
-            style={{ gridTemplateColumns: 'repeat(4, 1fr)', display: 'grid', gap: '8px' }}
-          >
+          <div className="metadata-grid-4">
             <div className="diagnostic-item" style={{ flexDirection: 'column', alignItems: 'flex-start', padding: '8px 12px' }}>
               <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>CATEGORY</span>
               <span style={{ fontWeight: 600, fontSize: '0.82rem' }}>{currentFinding.category}</span>

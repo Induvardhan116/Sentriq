@@ -18,11 +18,15 @@ import {
   scanCloudAccount,
   deleteCloudAccount,
   updateCloudFindingStatus,
+  isAuthStatusError,
 } from '../services/api';
 import { CloudAccount, CloudFinding } from '../types/cloudSecurity';
 import { ConnectCloudModal } from './ConnectCloudModal';
+import { AuthRequiredState } from './AuthRequiredState';
+import { useAuth } from '../context/AuthContext';
 
 export const CloudSecurityView: React.FC = () => {
+  const { authStatus } = useAuth();
   const [accounts, setAccounts] = useState<CloudAccount[]>([]);
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const [findings, setFindings] = useState<CloudFinding[]>([]);
@@ -30,7 +34,10 @@ export const CloudSecurityView: React.FC = () => {
   const [loadingAccounts, setLoadingAccounts] = useState(false);
   const [loadingFindings, setLoadingFindings] = useState(false);
   const [scanning, setScanning] = useState(false);
+  const [authBlocked, setAuthBlocked] = useState(false);
+  const [authDisabledError, setAuthDisabledError] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirmDeleteAccId, setConfirmDeleteAccId] = useState<string | null>(null);
   const [isConnectModalOpen, setIsConnectModalOpen] = useState(false);
 
   // Filters
@@ -46,20 +53,37 @@ export const CloudSecurityView: React.FC = () => {
   const [triageError, setTriageError] = useState<string | null>(null);
 
   const loadAccounts = useCallback(async () => {
+    if (authStatus === 'loading') return;
+    if (authStatus === 'unauthenticated' || authStatus === 'unavailable') {
+      setAccounts([]);
+      setAuthBlocked(true);
+      setAuthDisabledError(authStatus === 'unavailable');
+      setLoadingAccounts(false);
+      return;
+    }
+
     try {
       setLoadingAccounts(true);
       setError(null);
+      setAuthBlocked(false);
+      setAuthDisabledError(false);
       const data = await fetchCloudAccounts();
       setAccounts(data);
       if (data.length > 0 && !selectedAccountId) {
         setSelectedAccountId(data[0].id);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to fetch cloud accounts');
+      const status = (err as { status?: number })?.status;
+      if (isAuthStatusError(err)) {
+        setAuthBlocked(true);
+        setAuthDisabledError(status === 503);
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to fetch cloud accounts');
+      }
     } finally {
       setLoadingAccounts(false);
     }
-  }, [selectedAccountId]);
+  }, [selectedAccountId, authStatus]);
 
   const loadFindings = useCallback(async (accId: string) => {
     try {
@@ -100,15 +124,15 @@ export const CloudSecurityView: React.FC = () => {
   };
 
   const handleDeleteAccount = async (accId: string) => {
-    if (!window.confirm('Are you sure you want to delete this cloud account integration?')) return;
     try {
       await deleteCloudAccount(accId);
       setAccounts((prev) => prev.filter((a) => a.id !== accId));
       if (selectedAccountId === accId) {
         setSelectedAccountId(accounts.find((a) => a.id !== accId)?.id || null);
       }
+      setConfirmDeleteAccId(null);
     } catch (err) {
-      alert(err instanceof Error ? err.message : 'Failed to delete cloud account');
+      setError(err instanceof Error ? err.message : 'Failed to delete cloud account');
     }
   };
 
@@ -190,9 +214,6 @@ export const CloudSecurityView: React.FC = () => {
             <h1 style={{ fontSize: '1.4rem', fontWeight: 700, color: 'var(--text-primary)', margin: 0 }}>
               Cloud Security Posture (CSPM)
             </h1>
-            <span className="badge badge-cyan" style={{ fontSize: '0.72rem' }}>
-              Phase 8 Active
-            </span>
           </div>
           <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', margin: '4px 0 0' }}>
             Read-only configuration compliance auditing for AWS, GCP, and Supabase mapped to CIS benchmarks.
@@ -224,8 +245,20 @@ export const CloudSecurityView: React.FC = () => {
         </div>
       )}
 
+      {authBlocked ? (
+        <AuthRequiredState
+          authDisabled={authDisabledError}
+          onRetry={loadAccounts}
+          description={
+            authDisabledError
+              ? 'Authentication is currently disabled on this environment. Cloud accounts and CIS compliance findings are protected.'
+              : 'Sign in to inspect connected cloud accounts and review CIS posture findings.'
+          }
+        />
+      ) : (
+      <>
       {/* Main Grid: Accounts List (Left) + Detailed Audit Inspector (Right) */}
-      <div style={{ display: 'grid', gridTemplateColumns: '320px 1fr', gap: '20px' }}>
+      <div className="split-layout">
         {/* Left Column: Account Selector */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
           <div style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
@@ -352,14 +385,37 @@ export const CloudSecurityView: React.FC = () => {
                       <Play size={14} className={scanning ? 'spin' : ''} />
                       {scanning ? 'Auditing CIS Rules...' : 'Run CSPM Scan'}
                     </button>
-                    <button
-                      className="btn-icon"
-                      onClick={() => handleDeleteAccount(selectedAccount.id)}
-                      title="Delete account integration"
-                      style={{ color: 'var(--text-muted)' }}
-                    >
-                      <Trash2 size={16} />
-                    </button>
+                    {confirmDeleteAccId === selectedAccount.id ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn-danger"
+                          onClick={() => handleDeleteAccount(selectedAccount.id)}
+                          style={{ padding: '4px 10px', fontSize: '0.74rem' }}
+                        >
+                          Confirm Delete
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={() => setConfirmDeleteAccId(null)}
+                          style={{ padding: '4px 10px', fontSize: '0.74rem' }}
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-icon"
+                        onClick={() => setConfirmDeleteAccId(selectedAccount.id)}
+                        title="Delete account integration"
+                        aria-label={`Delete ${selectedAccount.name}`}
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        <Trash2 size={16} />
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -611,6 +667,8 @@ export const CloudSecurityView: React.FC = () => {
           setSelectedAccountId(newAcc.id);
         }}
       />
+      </>
+      )}
     </div>
   );
 };

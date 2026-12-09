@@ -25,7 +25,10 @@ import {
   fetchPostureTrends,
   fetchProjectRankings,
   fetchProjects,
+  isAuthStatusError,
 } from '../services/api';
+import { AuthRequiredState } from './AuthRequiredState';
+import { useAuth } from '../context/AuthContext';
 
 interface RiskAnalyticsViewProps {
   onNavigateProject?: (projectId: string) => void;
@@ -36,6 +39,7 @@ export const RiskAnalyticsView: React.FC<RiskAnalyticsViewProps> = ({
   onNavigateProject,
   onNavigateFindings,
 }) => {
+  const { authStatus } = useAuth();
   const [summary, setSummary] = useState<RiskSummaryResponse | null>(null);
   const [trends, setTrends] = useState<PostureTrendsResponse | null>(null);
   const [rankings, setRankings] = useState<ProjectRankingsResponse | null>(null);
@@ -44,18 +48,34 @@ export const RiskAnalyticsView: React.FC<RiskAnalyticsViewProps> = ({
   const [selectedProjectId, setSelectedProjectId] = useState<string>('all');
   const [trendDays, setTrendDays] = useState<number>(30);
   const [loading, setLoading] = useState<boolean>(true);
+  const [authBlocked, setAuthBlocked] = useState<boolean>(false);
+  const [authDisabledError, setAuthDisabledError] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
   // Load project dropdown items
   useEffect(() => {
+    if (authStatus !== 'authenticated') return;
     fetchProjects()
       .then(setProjects)
       .catch((err) => console.error('Failed to load projects list:', err));
-  }, []);
+  }, [authStatus]);
 
   const loadData = useCallback(async () => {
+    if (authStatus === 'loading') return;
+    if (authStatus === 'unauthenticated' || authStatus === 'unavailable') {
+      setSummary(null);
+      setTrends(null);
+      setRankings(null);
+      setAuthBlocked(true);
+      setAuthDisabledError(authStatus === 'unavailable');
+      setLoading(false);
+      return;
+    }
+
     setLoading(true);
     setError(null);
+    setAuthBlocked(false);
+    setAuthDisabledError(false);
     try {
       const projFilter = selectedProjectId !== 'all' ? selectedProjectId : undefined;
       const [summaryRes, trendsRes, rankingsRes] = await Promise.all([
@@ -67,12 +87,18 @@ export const RiskAnalyticsView: React.FC<RiskAnalyticsViewProps> = ({
       setTrends(trendsRes);
       setRankings(rankingsRes);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to retrieve risk analytics';
-      setError(msg);
+      const status = (err as { status?: number })?.status;
+      if (isAuthStatusError(err)) {
+        setAuthBlocked(true);
+        setAuthDisabledError(status === 503);
+      } else {
+        const msg = err instanceof Error ? err.message : 'Failed to retrieve risk analytics';
+        setError(msg);
+      }
     } finally {
       setLoading(false);
     }
-  }, [selectedProjectId, trendDays]);
+  }, [selectedProjectId, trendDays, authStatus]);
 
   useEffect(() => {
     loadData();
@@ -182,9 +208,21 @@ export const RiskAnalyticsView: React.FC<RiskAnalyticsViewProps> = ({
         </div>
       )}
 
+      {authBlocked ? (
+        <AuthRequiredState
+          authDisabled={authDisabledError}
+          onRetry={loadData}
+          description={
+            authDisabledError
+              ? 'Authentication is currently disabled on this environment. Aggregate risk analytics and posture trends are protected.'
+              : 'Sign in to inspect security posture scoring, remediation metrics, and domain exposure analytics.'
+          }
+        />
+      ) : (
+      <>
       {/* Posture Score Hero & KPIs Grid */}
       {summary && (
-        <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 2fr', gap: '16px' }}>
+        <div className="analytics-hero-grid">
           {/* Executive Posture Score Card */}
           <div
             className="surface-card"
@@ -193,7 +231,7 @@ export const RiskAnalyticsView: React.FC<RiskAnalyticsViewProps> = ({
               flexDirection: 'column',
               justifyContent: 'space-between',
               padding: '24px',
-              border: `1px solid ${getScoreColor(summary.overall_posture_score)}33`,
+              border: `1px solid ${summary.total_scans > 0 ? `${getScoreColor(summary.overall_posture_score)}33` : 'var(--border-subtle)'}`,
             }}
           >
             <div>
@@ -201,25 +239,36 @@ export const RiskAnalyticsView: React.FC<RiskAnalyticsViewProps> = ({
                 <span style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase' }}>
                   Overall Posture Score
                 </span>
-                <span className={`badge ${getGradeBadgeClass(summary.grade)}`}>
-                  {summary.grade.toUpperCase()}
+                <span className={`badge ${summary.total_scans > 0 ? getGradeBadgeClass(summary.grade) : 'badge-secondary'}`}>
+                  {summary.total_scans > 0 ? summary.grade.toUpperCase() : 'NO SCANS'}
                 </span>
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', marginTop: '16px' }}>
-                <span
-                  style={{
-                    fontSize: '3.6rem',
-                    fontWeight: 900,
-                    fontFamily: 'var(--font-mono)',
-                    color: getScoreColor(summary.overall_posture_score),
-                    lineHeight: 1,
-                  }}
-                >
-                  {summary.overall_posture_score}
-                </span>
-                <span style={{ fontSize: '1.2rem', color: 'var(--text-muted)' }}>/100</span>
-              </div>
+              {summary.total_scans > 0 ? (
+                <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', marginTop: '16px' }}>
+                  <span
+                    style={{
+                      fontSize: '3.6rem',
+                      fontWeight: 900,
+                      fontFamily: 'var(--font-mono)',
+                      color: getScoreColor(summary.overall_posture_score),
+                      lineHeight: 1,
+                    }}
+                  >
+                    {summary.overall_posture_score}
+                  </span>
+                  <span style={{ fontSize: '1.2rem', color: 'var(--text-muted)' }}>/100</span>
+                </div>
+              ) : (
+                <div style={{ marginTop: '16px' }}>
+                  <div style={{ fontSize: '1.35rem', fontWeight: 700, color: 'var(--text-secondary)' }}>
+                    Not Calculated
+                  </div>
+                  <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: '6px', marginBottom: 0 }}>
+                    Complete at least one security scan to calculate your security posture score.
+                  </p>
+                </div>
+              )}
 
               {/* Ceiling Caps Alert */}
               {summary.active_caps_applied.length > 0 && (
@@ -257,7 +306,7 @@ export const RiskAnalyticsView: React.FC<RiskAnalyticsViewProps> = ({
           </div>
 
           {/* Telemetry & Remediation KPIs */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '12px' }}>
+          <div className="form-grid-2" style={{ gap: '12px' }}>
             {/* Remediation Velocity */}
             <div className="surface-card" style={{ padding: '18px' }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -606,6 +655,8 @@ export const RiskAnalyticsView: React.FC<RiskAnalyticsViewProps> = ({
             </div>
           )}
         </div>
+      )}
+      </>
       )}
     </div>
   );

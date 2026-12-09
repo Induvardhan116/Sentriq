@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { X, UploadCloud, AlertCircle, FileCode } from 'lucide-react';
+import React, { useState, useRef } from 'react';
+import { X, UploadCloud, AlertCircle, Upload } from 'lucide-react';
 import { importApiSpec } from '../services/api';
 import { ApiSpec } from '../types/apiSecurity';
 
@@ -8,81 +8,6 @@ interface ImportSpecModalProps {
   onClose: () => void;
   onSpecImported: (spec: ApiSpec) => void;
 }
-
-const SAMPLE_SPEC_JSON = JSON.stringify(
-  {
-    openapi: "3.0.0",
-    info: {
-      title: "Core Banking Gateway API",
-      version: "2.1.0",
-      description: "Internal banking transactions and user accounts service"
-    },
-    servers: [
-      { url: "https://api.banking.example.com/v1" }
-    ],
-    paths: {
-      "/api/accounts": {
-        get: {
-          summary: "List user accounts",
-          responses: {
-            "200": {
-              description: "Account listings",
-              content: {
-                "application/json": {
-                  schema: {
-                    type: "array",
-                    items: {
-                      type: "object",
-                      properties: {
-                        account_number: { type: "string" },
-                        balance: { type: "number" },
-                        ssn: { type: "string" },
-                        api_key: { type: "string" }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      },
-      "/api/transfers": {
-        post: {
-          summary: "Execute funds transfer without authentication",
-          requestBody: {
-            required: true,
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    source: { type: "string" },
-                    destination: { type: "string" },
-                    amount: { type: "number" }
-                  }
-                }
-              }
-            }
-          },
-          responses: {
-            "200": { description: "Transfer initiated" }
-          }
-        }
-      },
-      "/api/admin/debug-dump": {
-        get: {
-          summary: "Debug environment variables",
-          responses: {
-            "200": { description: "Debug dump" }
-          }
-        }
-      }
-    }
-  },
-  null,
-  2
-);
 
 export const ImportSpecModal: React.FC<ImportSpecModalProps> = ({
   isOpen,
@@ -95,15 +20,25 @@ export const ImportSpecModal: React.FC<ImportSpecModalProps> = ({
   const [rawSpec, setRawSpec] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   if (!isOpen) return null;
 
-  const handleLoadSample = () => {
-    setTitle('Core Banking Gateway API');
-    setVersion('2.1.0');
-    setBaseUrl('https://api.banking.example.com/v1');
-    setRawSpec(SAMPLE_SPEC_JSON);
-    setError(null);
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      setRawSpec(text);
+      if (!title.trim()) {
+        setTitle(file.name.replace(/\.(json|ya?ml)$/i, ''));
+      }
+      setError(null);
+    } catch {
+      setError('Failed to read the selected schema file.');
+    } finally {
+      e.target.value = '';
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -228,23 +163,32 @@ export const ImportSpecModal: React.FC<ImportSpecModalProps> = ({
               <label style={{ fontSize: '0.82rem', fontWeight: 500, color: 'var(--text-secondary)' }}>
                 OpenAPI 3.0 / Swagger 2.0 Schema (JSON or YAML) *
               </label>
-              <button
-                type="button"
-                onClick={handleLoadSample}
-                style={{
-                  background: 'none',
-                  border: 'none',
-                  color: 'var(--accent-cyan)',
-                  fontSize: '0.78rem',
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '4px',
-                  padding: 0,
-                }}
-              >
-                <FileCode size={13} /> Load Sample Schema
-              </button>
+              <div>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".json,.yaml,.yml"
+                  onChange={handleFileUpload}
+                  style={{ display: 'none' }}
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  style={{
+                    background: 'none',
+                    border: 'none',
+                    color: 'var(--accent-cyan)',
+                    fontSize: '0.78rem',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                    padding: 0,
+                  }}
+                >
+                  <Upload size={13} /> Upload Schema File
+                </button>
+              </div>
             </div>
             <textarea
               placeholder="Paste raw OpenAPI 3.0 or Swagger JSON/YAML schema here..."

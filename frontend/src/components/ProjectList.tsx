@@ -17,10 +17,15 @@ import { Project } from '../types/project';
 import { triggerScan } from '../services/api';
 import { EditProjectModal } from './EditProjectModal';
 import { DeleteProjectModal } from './DeleteProjectModal';
+import { AuthRequiredState } from './AuthRequiredState';
 
 interface ProjectListProps {
   projects: Project[];
   loading: boolean;
+  authBlocked?: boolean;
+  authDisabled?: boolean;
+  error?: string | null;
+  onRetry?: () => void;
   onOpenCreateModal: () => void;
   onSelectScan: (scanId: string) => void;
   onSelectProject?: (projectId: string) => void;
@@ -30,6 +35,10 @@ interface ProjectListProps {
 export const ProjectList: React.FC<ProjectListProps> = ({
   projects,
   loading,
+  authBlocked = false,
+  authDisabled = false,
+  error = null,
+  onRetry,
   onOpenCreateModal,
   onSelectScan,
   onSelectProject,
@@ -139,8 +148,28 @@ export const ProjectList: React.FC<ProjectListProps> = ({
 
       {loading && projects.length === 0 ? (
         <div className="surface-card" style={{ padding: '40px', textAlign: 'center' }}>
-          <RefreshCw size={24} style={{ animation: 'spin 1s linear infinite', margin: '0 auto 12px' }} />
+          <RefreshCw size={24} className="spin" style={{ margin: '0 auto 12px' }} />
           <div>Loading projects...</div>
+        </div>
+      ) : authBlocked ? (
+        <AuthRequiredState
+          authDisabled={authDisabled}
+          onRetry={onRetry}
+          description={
+            authDisabled
+              ? 'Authentication is currently disabled on this environment. Project targets and scan configurations are protected.'
+              : 'Sign in to manage security assessment projects and launch website scans.'
+          }
+        />
+      ) : error ? (
+        <div className="surface-card" style={{ padding: '32px', textAlign: 'center' }}>
+          <AlertCircle size={32} color="var(--accent-rose)" style={{ margin: '0 auto 10px' }} />
+          <p style={{ color: 'var(--text-primary)', fontWeight: 600, marginBottom: '6px' }}>{error}</p>
+          {onRetry && (
+            <button type="button" className="btn-secondary" onClick={onRetry} style={{ margin: '10px auto 0' }}>
+              Retry
+            </button>
+          )}
         </div>
       ) : projects.length === 0 ? (
         <div className="surface-card" style={{ padding: '50px 20px', textAlign: 'center' }}>

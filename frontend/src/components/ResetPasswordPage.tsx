@@ -1,12 +1,16 @@
 import React, { useState } from 'react';
 import { Shield, Lock, ArrowRight, CheckCircle2, AlertCircle, Check, X } from 'lucide-react';
 import { authConfirmPasswordReset } from '../services/api';
+import { useAuth } from '../context/AuthContext';
+import { AUTH_UNAVAILABLE_MESSAGE } from '../context/authStateMachine';
 
 interface ResetPasswordPageProps {
   token?: string;
 }
 
 export const ResetPasswordPage: React.FC<ResetPasswordPageProps> = ({ token }) => {
+  const { authStatus } = useAuth();
+  const authAvailable = authStatus !== 'unavailable';
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [loading, setLoading] = useState(false);
@@ -90,6 +94,18 @@ export const ResetPasswordPage: React.FC<ResetPasswordPageProps> = ({ token }) =
             Choose a strong, unique password for your account.
           </p>
         </div>
+
+        {!authAvailable && (
+          <div className="alert-banner alert-warning" style={{ marginBottom: '18px' }}>
+            <AlertCircle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+            <div>
+              <strong>{AUTH_UNAVAILABLE_MESSAGE}</strong>{' '}
+              <a href="#/overview" style={{ color: 'var(--accent-cyan)', textDecoration: 'underline' }}>
+                Return to Overview
+              </a>
+            </div>
+          </div>
+        )}
 
         {!token ? (
           <div style={{ textAlign: 'center' }}>

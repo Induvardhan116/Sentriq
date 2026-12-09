@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, Cloud, AlertCircle, Sparkles } from 'lucide-react';
+import { X, Cloud, AlertCircle } from 'lucide-react';
 import { createCloudAccount } from '../services/api';
 import { CloudAccount, CloudProvider } from '../types/cloudSecurity';
 
@@ -23,23 +23,6 @@ export const ConnectCloudModal: React.FC<ConnectCloudModalProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   if (!isOpen) return null;
-
-  const handleApplyPreset = (presetType: 'aws' | 'supabase') => {
-    if (presetType === 'aws') {
-      setProvider('aws');
-      setName('Production AWS Cloud Infrastructure');
-      setAccountIdentifier('123456789012');
-      setRoleArnOrRef('arn:aws:iam::123456789012:role/SentriqReadOnlyAuditRole');
-      setRegion('us-east-1');
-    } else {
-      setProvider('supabase');
-      setName('Production Supabase PostgreSQL PaaS');
-      setAccountIdentifier('sb-proj-prod-core');
-      setRoleArnOrRef('sb_read_only_audit_token_9918');
-      setRegion('us-east-1');
-    }
-    setError(null);
-  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -118,27 +101,6 @@ export const ConnectCloudModal: React.FC<ConnectCloudModalProps> = ({
               <span>{error}</span>
             </div>
           )}
-
-          {/* Quick presets */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-            <Sparkles size={14} color="var(--accent-cyan)" /> Quick Presets:
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={() => handleApplyPreset('aws')}
-              style={{ padding: '2px 8px', fontSize: '0.74rem' }}
-            >
-              Sample AWS
-            </button>
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={() => handleApplyPreset('supabase')}
-              style={{ padding: '2px 8px', fontSize: '0.74rem' }}
-            >
-              Sample Supabase
-            </button>
-          </div>
 
           <div style={{ display: 'flex', gap: '12px' }}>
             <div style={{ flex: 1 }}>

@@ -109,7 +109,7 @@ export const CreateProjectModal: React.FC<CreateProjectModalProps> = ({
               type="text"
               required
               className="form-input"
-              placeholder="e.g. Production Web App, Demo E-Commerce"
+              placeholder="e.g. Production Web Portal"
               value={name}
               onChange={(e) => setName(e.target.value)}
             />

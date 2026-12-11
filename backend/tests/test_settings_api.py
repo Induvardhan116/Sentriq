@@ -198,3 +198,120 @@ async def test_user_preferences_persistence(async_client: AsyncClient):
     assert updated["scanner_timeout_seconds"] == 45
     assert updated["notify_email_critical_finding"] is False
     assert updated["default_scan_cadence"] == "daily"
+
+
+@pytest.mark.asyncio
+async def test_change_password_revokes_other_active_sessions_preserves_current(async_client: AsyncClient):
+    """Successful password change revokes all other active sessions, preserves current session, and ignores failures."""
+    tenant = await create_test_tenant(
+        "pass_revoke_sessions@sentriq.io",
+        initial_password="CurrentSecurePass123!",
+    )
+
+    sec_token_1 = generate_session_token()
+    sec_token_2 = generate_session_token()
+    expired_token = generate_session_token()
+
+    async with AsyncSessionLocal() as session:
+        now = datetime.now(timezone.utc)
+        session.add_all(
+            [
+                UserSession(
+                    user_id=tenant["id"],
+                    token_hash=hash_session_token(sec_token_1),
+                    ip_address="198.51.100.10",
+                    user_agent="Secondary-Chrome",
+                    expires_at=now + timedelta(days=5),
+                    revoked_at=None,
+                ),
+                UserSession(
+                    user_id=tenant["id"],
+                    token_hash=hash_session_token(sec_token_2),
+                    ip_address="198.51.100.11",
+                    user_agent="Secondary-Mobile",
+                    expires_at=now + timedelta(days=3),
+                    revoked_at=None,
+                ),
+                UserSession(
+                    user_id=tenant["id"],
+                    token_hash=hash_session_token(expired_token),
+                    ip_address="198.51.100.12",
+                    user_agent="Expired-Browser",
+                    expires_at=now - timedelta(hours=1),
+                    revoked_at=None,
+                ),
+            ]
+        )
+        await session.commit()
+
+    # 1. Failed password change must NOT revoke any active session
+    bad_res = await async_client.post(
+        "/api/settings/password",
+        json={
+            "current_password": "WrongPassword!",
+            "new_password": "NewStrongPassword123!",
+        },
+        headers=tenant["headers"],
+        cookies=tenant["cookies"],
+    )
+    assert bad_res.status_code == 400
+
+    sec1_check_before = await async_client.get(
+        "/api/settings/profile",
+        cookies={settings.SESSION_COOKIE_NAME: sec_token_1},
+    )
+    assert sec1_check_before.status_code == 200
+
+    sec2_check_before = await async_client.get(
+        "/api/settings/profile",
+        cookies={settings.SESSION_COOKIE_NAME: sec_token_2},
+    )
+    assert sec2_check_before.status_code == 200
+
+    expired_check_before = await async_client.get(
+        "/api/settings/profile",
+        cookies={settings.SESSION_COOKIE_NAME: expired_token},
+    )
+    assert expired_check_before.status_code == 401
+
+    # 2. Successful password change revokes both active secondary sessions, preserves current
+    ok_res = await async_client.post(
+        "/api/settings/password",
+        json={
+            "current_password": "CurrentSecurePass123!",
+            "new_password": "NewStrongPassword123!",
+        },
+        headers=tenant["headers"],
+        cookies=tenant["cookies"],
+    )
+    assert ok_res.status_code == 200
+    assert ok_res.json()["revoked_other_sessions"] == 2
+
+    # Current session remains authenticated and sees only itself
+    current_sessions_res = await async_client.get(
+        "/api/settings/sessions",
+        cookies=tenant["cookies"],
+    )
+    assert current_sessions_res.status_code == 200
+    assert len(current_sessions_res.json()) == 1
+    assert current_sessions_res.json()[0]["is_current"] is True
+
+    # Both other active sessions are now rejected
+    sec1_after = await async_client.get(
+        "/api/settings/profile",
+        cookies={settings.SESSION_COOKIE_NAME: sec_token_1},
+    )
+    assert sec1_after.status_code == 401
+
+    sec2_after = await async_client.get(
+        "/api/settings/profile",
+        cookies={settings.SESSION_COOKIE_NAME: sec_token_2},
+    )
+    assert sec2_after.status_code == 401
+
+    # Expired session stays rejected and was not counted among revoked active sessions
+    expired_after = await async_client.get(
+        "/api/settings/profile",
+        cookies={settings.SESSION_COOKIE_NAME: expired_token},
+    )
+    assert expired_after.status_code == 401

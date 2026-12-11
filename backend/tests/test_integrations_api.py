@@ -96,10 +96,23 @@ async def test_webhook_creation_and_ssrf_protection(async_client: AsyncClient):
 
 @pytest.mark.asyncio
 async def test_scan_schedule_management(async_client: AsyncClient):
-    """Should register automated recurring scan schedules."""
+    """Should register automated recurring scan schedules for owned projects."""
+    from app.models.project import Project
+
     tenant = await create_test_tenant("schedule_user@sentriq.io")
 
     target_id = str(uuid.uuid4())
+    async with AsyncSessionLocal() as session:
+        proj = Project(
+            id=target_id,
+            owner_id=tenant["id"],
+            name="Main Production Web App",
+            target_url="https://example.com/",
+            authorization_confirmed=True,
+        )
+        session.add(proj)
+        await session.commit()
+
     payload = {
         "target_type": "project",
         "target_id": target_id,
@@ -129,17 +142,38 @@ async def test_scan_schedule_management(async_client: AsyncClient):
     schedules = list_res.json()
     assert any(s["id"] == schedule_id for s in schedules)
 
-    # Execute schedule on demand
-    run_res = await async_client.post(
-        f"/api/integrations/schedules/{schedule_id}/run",
-        headers=tenant["headers"],
-        cookies=tenant["cookies"],
-    )
+    # Execute schedule on demand (mocking scanner HTTP call cleanly)
+    from unittest.mock import patch, AsyncMock
+    from app.models.scan import Scan
+    from sqlalchemy import select
+    mock_scan_res = {
+        "success": True,
+        "target_url": "https://example.com/",
+        "overall_score": 90,
+        "score_grade": "Excellent",
+        "findings": [],
+        "counts": {"critical": 0, "high": 0, "medium": 0, "low": 0, "informational": 0},
+        "error": None,
+    }
+    with patch("app.scanners.web.scanner.WebsiteScanner.scan", new_callable=AsyncMock, return_value=mock_scan_res):
+        run_res = await async_client.post(
+            f"/api/integrations/schedules/{schedule_id}/run",
+            headers=tenant["headers"],
+            cookies=tenant["cookies"],
+        )
+        import asyncio
+        await asyncio.sleep(0.1)
+
     assert run_res.status_code == 200
     run_data = run_res.json()
     assert run_data["schedule_id"] == schedule_id
+    assert run_data["scan_id"] is not None
     assert run_data["last_run_at"] is not None
     assert run_data["next_run_at"] is not None
+    async with AsyncSessionLocal() as session:
+        created_scan = (await session.execute(select(Scan).where(Scan.id == run_data["scan_id"]))).scalar_one_or_none()
+        assert created_scan is not None
+        assert created_scan.project_id == target_id
 
     # Delete schedule
     del_res = await async_client.delete(
@@ -151,9 +185,85 @@ async def test_scan_schedule_management(async_client: AsyncClient):
 
 
 @pytest.mark.asyncio
+async def test_schedule_creation_enforces_target_ownership(async_client: AsyncClient):
+    """Tenant A must NOT be allowed to schedule scans against Tenant B's targets (IDOR defense)."""
+    from app.models.project import Project
+
+    tenant_a = await create_test_tenant("sched_owner_a@sentriq.io")
+    tenant_b = await create_test_tenant("sched_owner_b@sentriq.io")
+
+    proj_b_id = str(uuid.uuid4())
+    async with AsyncSessionLocal() as session:
+        session.add(
+            Project(
+                id=proj_b_id,
+                owner_id=tenant_b["id"],
+                name="Tenant B Private Site",
+                target_url="https://example.com/",
+                authorization_confirmed=True,
+            )
+        )
+        await session.commit()
+
+    # Cross-tenant target rejected with 404
+    idor_res = await async_client.post(
+        "/api/integrations/schedules",
+        json={
+            "target_type": "project",
+            "target_id": proj_b_id,
+            "target_name": "Unauthorized Schedule",
+            "frequency": "daily",
+        },
+        headers=tenant_a["headers"],
+        cookies=tenant_a["cookies"],
+    )
+    assert idor_res.status_code == 404
+
+
+@pytest.mark.asyncio
 async def test_siem_event_generation_cef(async_client: AsyncClient):
-    """Should generate security event stream compliant with CEF format."""
+    """Should return empty list with zero findings, and emit real CEF events when findings exist."""
+    from app.models.project import Project
+    from app.models.scan import Scan
+    from app.models.finding import Finding
+
     tenant = await create_test_tenant("siem_officer@sentriq.io")
+
+    # 1. Empty state: zero synthetic placeholder logs
+    empty_res = await async_client.get(
+        "/api/integrations/siem/events",
+        cookies=tenant["cookies"],
+    )
+    assert empty_res.status_code == 200
+    assert empty_res.json() == []
+
+    # 2. Real finding generates authentic CEF log item
+    async with AsyncSessionLocal() as session:
+        p = Project(
+            id=str(uuid.uuid4()),
+            owner_id=tenant["id"],
+            name="SIEM Perimeter",
+            target_url="https://example.com/",
+            authorization_confirmed=True,
+        )
+        session.add(p)
+        await session.flush()
+        s = Scan(id=str(uuid.uuid4()), project_id=p.id, target_url=p.target_url, status="completed")
+        session.add(s)
+        await session.flush()
+        session.add(
+            Finding(
+                id=str(uuid.uuid4()),
+                scan_id=s.id,
+                title="Missing HSTS Header",
+                description="HSTS absent",
+                severity="high",
+                category="headers",
+                risk_score=75,
+                status="open",
+            )
+        )
+        await session.commit()
 
     res = await async_client.get(
         "/api/integrations/siem/events",
@@ -161,10 +271,11 @@ async def test_siem_event_generation_cef(async_client: AsyncClient):
     )
     assert res.status_code == 200
     events = res.json()
-    assert len(events) >= 1
+    assert len(events) == 1
     first_event = events[0]
     assert "CEF:0|Sentriq|ASPM|1.0|" in first_event["cef_string"]
-    assert "severity" in first_event
+    assert "Missing HSTS Header" in first_event["cef_string"]
+    assert first_event["severity"] == "HIGH"
     assert "timestamp" in first_event
 
 

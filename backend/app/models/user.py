@@ -185,6 +185,32 @@ class LoginAttempt(Base):
     )
 
 
+class RegistrationAttempt(Base):
+    """Persistent audit record for per-IP registration rate limiting."""
+
+    __tablename__ = "registration_attempts"
+
+    id: Mapped[str] = mapped_column(
+        String(36), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    ip_address: Mapped[str] = mapped_column(
+        String(45), nullable=False, index=True
+    )
+    email: Mapped[Optional[str]] = mapped_column(
+        String(255), nullable=True, index=True
+    )
+    attempted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+        index=True,
+    )
+
+    __table_args__ = (
+        Index("ix_registration_attempts_ip_attempted_at", "ip_address", "attempted_at"),
+    )
+
+
 class OAuthState(Base, TimestampMixin):
     """Server-side tracked OAuth 2.0 authorization state for one-time replay protection."""
 

@@ -51,7 +51,8 @@ Before triggering any production deployment:
   npm --prefix frontend run build
   ```
 - [ ] **CORS Origins Aligned**: Ensure `CORS_ORIGINS` on Render contains the exact Vercel production origin: `https://sentriq-rouge.vercel.app`.
-- [ ] **Cookie Security Flags**: Ensure `COOKIE_SECURE=true`, `COOKIE_SAMESITE=none` (or `lax` if custom apex domain configured), and `COOKIE_DOMAIN` is correctly configured if sharing cross-subdomain.
+- [ ] **Cookie Security Flags & Proxy**: Keep `SESSION_COOKIE_SECURE=true` (enforced automatically when prod auth is active), `SESSION_COOKIE_SAMESITE=lax`, and route `/api/*` via `frontend/vercel.json` same-origin rewrites (leave `VITE_API_BASE_URL` empty).
+- [ ] **Rollback / Auth Toggle Procedure**: When disabling or re-enabling authentication in production, run `revoke_active_sessions_atomically(db)` and advance `AUTH_SESSION_EPOCH` to the current UTC timestamp before setting `AUTH_ENABLED=true`.
 
 ---
 

@@ -51,9 +51,14 @@ async def change_password(
     user_and_session: Tuple[User, UserSession] = Depends(get_current_user_and_session),
     _csrf: None = Depends(require_csrf_if_auth_enabled),
 ):
-    """Change user password, verifying existing password first."""
-    user, _ = user_and_session
-    return await SettingsService.change_password(db=db, user=user, payload=payload)
+    """Change user password and revoke all other active sessions while preserving current session."""
+    user, current_session = user_and_session
+    return await SettingsService.change_password(
+        db=db,
+        user=user,
+        payload=payload,
+        current_token_hash=current_session.token_hash if current_session else None,
+    )
 
 
 @router.get("/sessions", response_model=List[UserSessionItem])

@@ -518,25 +518,39 @@ def test_auth_enabled_environment_resolution():
     )
     assert prod_http.AUTH_ENABLED is False
 
-    # 3d. Sanctioned Vercel reverse-proxy gateway WITH verification SUCCEEDS
+    # 3d. Sanctioned Vercel reverse-proxy gateway WITH verification and strong SECRET_KEY SUCCEEDS
     prod_sanctioned_vercel = Settings(
+        ENVIRONMENT="production",
+        AUTH_ENABLED=True,
+        PRODUCTION_AUTH_VERIFIED=True,
+        SECRET_KEY="test-prod-secret-key-with-strong-entropy-minimum-32-bytes",
+        CORS_ORIGINS=["https://sentriq-rouge.vercel.app"],
+        FRONTEND_URL="https://sentriq-rouge.vercel.app",
+    )
+    assert prod_sanctioned_vercel.AUTH_ENABLED is True
+
+    # 3e. Production with default or weak SECRET_KEY FAILS CLOSED to False
+    prod_weak_secret = Settings(
         ENVIRONMENT="production",
         AUTH_ENABLED=True,
         PRODUCTION_AUTH_VERIFIED=True,
         CORS_ORIGINS=["https://sentriq-rouge.vercel.app"],
         FRONTEND_URL="https://sentriq-rouge.vercel.app",
     )
-    assert prod_sanctioned_vercel.AUTH_ENABLED is True
+    assert prod_weak_secret.AUTH_ENABLED is False
+    assert prod_weak_secret.DEBUG is False
 
     # 4. Production explicitly enabled WITH verified architecture AND custom domain
     prod_verified = Settings(
         ENVIRONMENT="production",
         AUTH_ENABLED=True,
         PRODUCTION_AUTH_VERIFIED=True,
+        SECRET_KEY="test-prod-secret-key-with-strong-entropy-minimum-32-bytes",
         CORS_ORIGINS=["https://app.sentriq.io"],
         FRONTEND_URL="https://app.sentriq.io",
     )
     assert prod_verified.AUTH_ENABLED is True
+    assert prod_verified.DEBUG is False
 
     # 4. Development defaults to AUTH_ENABLED = True
     dev_default = Settings(ENVIRONMENT="development")
@@ -585,6 +599,7 @@ def test_production_session_cookie_secure_enforcement():
         ENVIRONMENT="production",
         AUTH_ENABLED=True,
         PRODUCTION_AUTH_VERIFIED=True,
+        SECRET_KEY="test-prod-secret-key-with-strong-entropy-minimum-32-bytes",
         CORS_ORIGINS=["https://sentriq-rouge.vercel.app"],
         FRONTEND_URL="https://sentriq-rouge.vercel.app",
         SESSION_COOKIE_SECURE=False,
@@ -598,6 +613,7 @@ def test_production_session_cookie_secure_enforcement():
         ENVIRONMENT="production",
         AUTH_ENABLED=True,
         PRODUCTION_AUTH_VERIFIED=True,
+        SECRET_KEY="test-prod-secret-key-with-strong-entropy-minimum-32-bytes",
         CORS_ORIGINS=["https://sentriq-rouge.vercel.app"],
         FRONTEND_URL="https://sentriq-rouge.vercel.app",
         SESSION_COOKIE_SECURE=True,
@@ -646,6 +662,7 @@ def test_production_cookie_issuance_attributes():
         ENVIRONMENT="production",
         AUTH_ENABLED=True,
         PRODUCTION_AUTH_VERIFIED=True,
+        SECRET_KEY="test-prod-secret-key-with-strong-entropy-minimum-32-bytes",
         CORS_ORIGINS=["https://sentriq-rouge.vercel.app"],
         FRONTEND_URL="https://sentriq-rouge.vercel.app",
         SESSION_COOKIE_SECURE=False,  # Enforces True

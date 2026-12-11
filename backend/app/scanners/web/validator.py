@@ -129,6 +129,25 @@ def _is_ip_obj_private_or_reserved(
     ip_obj: Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
 ) -> bool:
     """Internal check for IP classifications across private, loopback, link-local, and reserved ranges."""
+    # Check IPv6-mapped IPv4 (e.g. ::ffff:100.64.0.1), IPv4-compatible IPv6, and DNS64/NAT64 Well-Known Prefix (64:ff9b::/96)
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        mapped = getattr(ip_obj, "ipv4_mapped", None)
+        if mapped:
+            return _is_ip_obj_private_or_reserved(mapped)
+        # RFC 6052 Well-Known Prefix 64:ff9b::/96 embeds translated IPv4 in low 32 bits.
+        # In Python 3.13+, 64:ff9b::/96 is flagged is_private=True per IANA special-purpose registry,
+        # which breaks legitimate DNS64 host resolution on IPv6 ISPs. Unwrap and validate the inner IPv4
+        # so private/loopback/metadata IPv4 targets (e.g. 64:ff9b::127.0.0.1) remain blocked while
+        # valid DNS64 translations of public IPv4 servers pass safely.
+        nat64_wkp = ipaddress.ip_network("64:ff9b::/96")
+        if ip_obj in nat64_wkp:
+            embedded_v4 = ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
+            return _is_ip_obj_private_or_reserved(embedded_v4)
+        ip_int = int(ip_obj)
+        if (ip_int >> 32) == 0 and ip_int not in (0, 1):
+            compat = ipaddress.IPv4Address(ip_int & 0xFFFFFFFF)
+            return _is_ip_obj_private_or_reserved(compat)
+
     if (
         ip_obj.is_private
         or ip_obj.is_loopback
@@ -142,16 +161,6 @@ def _is_ip_obj_private_or_reserved(
     for net in PRIVATE_NETWORKS:
         if ip_obj.version == net.version and ip_obj in net:
             return True
-
-    # Check IPv6-mapped IPv4 (e.g. ::ffff:100.64.0.1) or IPv4-compatible IPv6
-    if isinstance(ip_obj, ipaddress.IPv6Address):
-        mapped = getattr(ip_obj, "ipv4_mapped", None)
-        if mapped:
-            return _is_ip_obj_private_or_reserved(mapped)
-        ip_int = int(ip_obj)
-        if (ip_int >> 32) == 0 and ip_int not in (0, 1):
-            compat = ipaddress.IPv4Address(ip_int & 0xFFFFFFFF)
-            return _is_ip_obj_private_or_reserved(compat)
 
     return False
 

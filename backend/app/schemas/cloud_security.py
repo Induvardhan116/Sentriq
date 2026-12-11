@@ -44,7 +44,7 @@ class CloudAccountResponse(BaseModel):
     risk_score: int
     findings_count: int = 0
     connection_status: str = "Awaiting Live Cloud Credentials"
-    audit_mode: Optional[str] = "Simulated CIS Baseline Audit"
+    audit_mode: Optional[str] = "Configuration Snapshot Audit"
     last_scanned_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
@@ -54,7 +54,7 @@ class CloudAccountResponse(BaseModel):
 
 class CloudScanTrigger(BaseModel):
     config_data: Optional[Dict[str, Any]] = Field(
-        None, description="Optional simulated or extracted resource configuration dictionary"
+        None, description="Cloud resource configuration snapshot dictionary for CIS/OWASP assessment"
     )
 
 

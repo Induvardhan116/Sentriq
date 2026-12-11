@@ -5,7 +5,7 @@ from sqlalchemy import select, func, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.models.user import User, LoginAttempt
+from app.models.user import User, LoginAttempt, RegistrationAttempt
 from app.security.hasher import dummy_verify
 from app.security.limiter import (
     is_account_locked,
@@ -162,19 +162,85 @@ async def on_login_success(
     await db.flush()
 
 
+async def record_registration_attempt(
+    db: AsyncSession,
+    ip_address: str,
+    email: Optional[str] = None,
+) -> RegistrationAttempt:
+    """Persist a registration attempt in the audit table for per-IP rate limiting."""
+    attempt = RegistrationAttempt(
+        ip_address=ip_address,
+        email=email.strip().lower() if email else None,
+        attempted_at=datetime.now(timezone.utc),
+    )
+    db.add(attempt)
+    await db.flush()
+    return attempt
+
+
+async def check_registration_rate_limit(
+    db: AsyncSession,
+    ip_address: str,
+    max_attempts: int = 5,
+    window_minutes: Optional[int] = None,
+) -> Tuple[bool, Optional[str], Optional[int]]:
+    """Enforce per-IP registration rate limiting using the trusted proxy eligibility policy.
+
+    Returns:
+        (is_allowed, error_message, retry_after_seconds)
+    """
+    current_settings = get_settings()
+    if not is_ip_eligible_for_flood_limit(
+        ip_address, trust_proxy_headers=current_settings.TRUST_PROXY_HEADERS
+    ):
+        logger.debug(
+            "Skipping IP registration flood limiter for unverified/shared proxy IP %s.",
+            ip_address,
+        )
+        return True, None, None
+
+    effective_window = window_minutes if window_minutes is not None else current_settings.AUTH_LOCKOUT_MINUTES
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(minutes=effective_window)
+
+    query_count = (
+        select(func.count(RegistrationAttempt.id))
+        .where(RegistrationAttempt.ip_address == ip_address)
+        .where(RegistrationAttempt.attempted_at >= cutoff)
+    )
+    attempts_count = (await db.scalar(query_count)) or 0
+    if attempts_count >= max_attempts:
+        retry_after = max(60, effective_window * 60)
+        logger.warning(
+            "Registration rejected: IP rate limit exceeded (%d attempts in %dm) for %s",
+            attempts_count,
+            effective_window,
+            ip_address,
+        )
+        return (
+            False,
+            "Too many registration attempts from this network location. Please try again later.",
+            retry_after,
+        )
+
+    return True, None, None
+
+
 async def cleanup_old_login_attempts(
     db: AsyncSession,
     retention_hours: int = 24,
 ) -> int:
-    """Safely delete login attempt records older than the retention window.
+    """Safely delete login and registration attempt records older than the retention window.
 
-    Prevents the login_attempts audit table from growing indefinitely in production.
+    Prevents rate-limiting audit tables from growing indefinitely in production.
     """
     cutoff = datetime.now(timezone.utc) - timedelta(hours=retention_hours)
-    stmt = delete(LoginAttempt).where(LoginAttempt.attempted_at < cutoff)
-    result = await db.execute(stmt)
+    stmt_login = delete(LoginAttempt).where(LoginAttempt.attempted_at < cutoff)
+    res_login = await db.execute(stmt_login)
+    stmt_reg = delete(RegistrationAttempt).where(RegistrationAttempt.attempted_at < cutoff)
+    res_reg = await db.execute(stmt_reg)
     await db.commit()
-    return result.rowcount or 0
+    return (res_login.rowcount or 0) + (res_reg.rowcount or 0)
 
 
 async def periodic_login_attempts_cleanup(

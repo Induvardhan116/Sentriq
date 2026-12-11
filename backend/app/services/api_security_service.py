@@ -23,7 +23,7 @@ class ApiSecurityService:
     def _apply_tenant_isolation(cls, stmt, user: Optional[User]):
         """Filter queries by tenant ownership when auth is active."""
         settings = get_settings()
-        if settings.AUTH_ENABLED:
+        if settings.is_production or settings.AUTH_ENABLED:
             if not user:
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
@@ -41,6 +41,12 @@ class ApiSecurityService:
         user: Optional[User],
     ) -> ApiSpec:
         """Parse, ingest, and analyze an OpenAPI/Swagger schema."""
+        settings = get_settings()
+        if (settings.is_production or settings.AUTH_ENABLED) and not user:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required. No valid session found.",
+            )
         try:
             parsed_data, fmt = ApiSecurityAnalyzer.parse_spec_content(payload.raw_spec)
         except ValueError as exc:
@@ -215,9 +221,19 @@ class ApiSecurityService:
             )
 
         # Enforce tenant isolation on finding's parent spec
-        spec = finding.spec
         settings = get_settings()
-        if settings.AUTH_ENABLED and user and not user.is_superuser:
+        if (settings.is_production or settings.AUTH_ENABLED) and not user:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required. No valid session found.",
+            )
+        spec = finding.spec
+        if not spec:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Finding not found or access denied.",
+            )
+        if (settings.is_production or settings.AUTH_ENABLED) and user and not user.is_superuser:
             if spec.owner_id != user.id:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,

@@ -19,7 +19,7 @@ class FindingStatusEvent(Base):
         String(36), primary_key=True, default=lambda: str(uuid.uuid4())
     )
     finding_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("findings.id", ondelete="CASCADE"), nullable=False, index=True
+        String(36), ForeignKey("findings.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     user_id: Mapped[Optional[str]] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="RESTRICT"), nullable=True, index=True

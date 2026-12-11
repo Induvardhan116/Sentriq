@@ -216,8 +216,8 @@ async def test_resend_missing_api_key_in_production():
             raw_token=raw_token,
         )
         assert success is False
-        # Outbox still recorded for audit trail
-        assert test_outbox.get_latest_token_for(email) == raw_token
+        # Production must never capture plaintext tokens in test_outbox
+        assert test_outbox.get_latest_token_for(email) is None
     finally:
         settings.ENVIRONMENT = original_env
         settings.RESEND_API_KEY = original_key

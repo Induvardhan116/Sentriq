@@ -11,6 +11,7 @@ from app.database.session import get_db, AsyncSessionLocal
 from app.models.project import Project
 from app.models.scan import Scan
 from app.models.finding import Finding
+from app.models.finding_status_event import FindingStatusEvent
 from app.models.user import User
 from app.schemas.project import ProjectCreate, ProjectUpdate, ProjectResponse, ProjectDetailResponse
 from app.schemas.scan import ScanResponse
@@ -185,12 +186,17 @@ async def list_projects(
     user: Optional[User] = Depends(get_authenticated_user_or_dev_mode),
 ):
     """List projects accessible to the current user (or all projects if superuser/dev mode)."""
-    if settings.AUTH_ENABLED:
-        if user and user.is_superuser:
+    if settings.is_production or settings.AUTH_ENABLED:
+        if not user:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required. No valid session cookie found.",
+                headers={"WWW-Authenticate": "Cookie"},
+            )
+        if user.is_superuser:
             stmt = select(Project).order_by(Project.created_at.desc())
         else:
-            user_id = user.id if user else None
-            stmt = select(Project).where(Project.owner_id == user_id).order_by(Project.created_at.desc())
+            stmt = select(Project).where(Project.owner_id == user.id).order_by(Project.created_at.desc())
     else:
         stmt = select(Project).order_by(Project.created_at.desc())
 
@@ -435,6 +441,18 @@ async def delete_project(
     scan_ids = scan_ids_result.scalars().all()
 
     if scan_ids:
+        audit_exists = await db.scalar(
+            select(FindingStatusEvent.id)
+            .join(Finding, FindingStatusEvent.finding_id == Finding.id)
+            .where(Finding.scan_id.in_(scan_ids))
+            .limit(1)
+        )
+        if audit_exists is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot delete project because its findings contain immutable security audit history.",
+            )
+
         await db.execute(delete(Finding).where(Finding.scan_id.in_(scan_ids)))
         await db.execute(delete(Scan).where(Scan.project_id == project_id))
 

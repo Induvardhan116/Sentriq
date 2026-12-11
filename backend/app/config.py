@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import List, Union, Optional
@@ -9,13 +10,52 @@ ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 ENV_FILE = ROOT_DIR / ".env"
 
 
+_DEV_DEFAULT_SECRET_KEY = "sentriq-dev-secret-key-32-byte-hex-entropy-change-in-prod"
+
+
+def parse_session_epoch(val: Optional[Union[float, int, str]]) -> Optional[datetime]:
+    """Parse AUTH_SESSION_EPOCH strictly into a timezone-aware UTC datetime, or None if unset.
+
+    Raises ValueError on malformed non-empty values so misconfiguration fails fast
+    rather than silently disabling session epoch enforcement.
+    """
+    if val is None or val is False:
+        return None
+    if isinstance(val, bool):
+        raise ValueError("AUTH_SESSION_EPOCH cannot be a boolean value.")
+    if isinstance(val, (int, float)):
+        import math
+        if math.isnan(val) or math.isinf(val) or val < 0:
+            raise ValueError(f"Invalid numeric AUTH_SESSION_EPOCH: {val}")
+        return datetime.fromtimestamp(float(val), tz=timezone.utc)
+    if isinstance(val, str):
+        val_str = val.strip()
+        if not val_str:
+            return None
+        try:
+            import math
+            num = float(val_str)
+            if math.isnan(num) or math.isinf(num) or num < 0:
+                raise ValueError(f"Invalid numeric AUTH_SESSION_EPOCH: {val_str}")
+            return datetime.fromtimestamp(num, tz=timezone.utc)
+        except ValueError:
+            pass
+        try:
+            iso_candidate = val_str.replace("Z", "+00:00") if val_str.endswith("Z") else val_str
+            dt = datetime.fromisoformat(iso_candidate)
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except ValueError as exc:
+            raise ValueError(f"Malformed AUTH_SESSION_EPOCH value '{val_str}': expected Unix timestamp or ISO-8601 datetime.") from exc
+    raise ValueError(f"Unsupported AUTH_SESSION_EPOCH type: {type(val).__name__}")
+
+
 class Settings(BaseSettings):
     """Core application settings loaded from environment or .env file."""
 
     APP_NAME: str = "Sentriq"
     APP_VERSION: str = "0.1.0"
     ENVIRONMENT: str = "development"
-    DEBUG: bool = True
+    DEBUG: Optional[bool] = None
 
     # Server settings
     API_HOST: str = "0.0.0.0"
@@ -43,7 +83,7 @@ class Settings(BaseSettings):
     # In production, authentication is DISABLED by default until same-origin/same-site routing is established.
     # Enabling in production requires explicit AUTH_ENABLED=true in the deployment environment.
     AUTH_ENABLED: Optional[bool] = None
-    SECRET_KEY: str = "sentriq-dev-secret-key-32-byte-hex-entropy-change-in-prod"
+    SECRET_KEY: str = _DEV_DEFAULT_SECRET_KEY
     SESSION_COOKIE_NAME: str = "sentriq_session"
     SESSION_EXPIRE_DAYS: int = 7
     CSRF_COOKIE_NAME: str = "sentriq_csrf"
@@ -54,6 +94,11 @@ class Settings(BaseSettings):
     # Email Delivery (Resend HTTPS API)
     RESEND_API_KEY: Optional[str] = None
     EMAIL_FROM: str = "Sentriq Security <onboarding@resend.dev>"
+
+    # Session Invalidation Epoch (Unix timestamp float/int or ISO string)
+    # If set, any session created prior to this timestamp is automatically rejected as expired/invalid.
+    # Enables atomic, zero-database rollback and activation epoch boundary enforcement.
+    AUTH_SESSION_EPOCH: Optional[Union[float, int, str]] = None
 
 
 
@@ -123,7 +168,14 @@ class Settings(BaseSettings):
           for developer and testing usability, unless explicitly set to false.
         """
         is_prod = str(self.ENVIRONMENT).strip().lower() == "production"
+
+        # Strictly validate AUTH_SESSION_EPOCH at configuration load time (fail fast if malformed)
+        parse_session_epoch(self.AUTH_SESSION_EPOCH)
+
         if is_prod:
+            # Security invariant: disable debug mode, OpenAPI docs, and verbose errors in production
+            self.DEBUG = False
+
             origins = self.CORS_ORIGINS if isinstance(self.CORS_ORIGINS, list) else [str(self.CORS_ORIGINS)]
             frontend_str = str(self.FRONTEND_URL).strip().lower()
 
@@ -145,9 +197,16 @@ class Settings(BaseSettings):
                     return True
                 return False
 
+            secret_val = (self.SECRET_KEY or "").strip()
+            has_weak_secret = (
+                len(secret_val) < 32
+                or secret_val == _DEV_DEFAULT_SECRET_KEY
+                or "change-in-prod" in secret_val.lower()
+                or "dev-secret" in secret_val.lower()
+            )
             has_insecure = any(is_insecure_or_unsupported(orig) for orig in origins) or is_insecure_or_unsupported(frontend_str)
 
-            if has_insecure or not self.AUTH_ENABLED or not self.PRODUCTION_AUTH_VERIFIED:
+            if has_insecure or has_weak_secret or not self.AUTH_ENABLED or not self.PRODUCTION_AUTH_VERIFIED:
                 self.AUTH_ENABLED = False
             else:
                 self.AUTH_ENABLED = True
@@ -157,9 +216,21 @@ class Settings(BaseSettings):
                 # SESSION_COOKIE_SECURE=false must NOT override this requirement.
                 self.SESSION_COOKIE_SECURE = True
         else:
+            if self.DEBUG is None:
+                self.DEBUG = True
             if self.AUTH_ENABLED is None:
                 self.AUTH_ENABLED = True
         return self
+
+    @property
+    def is_production(self) -> bool:
+        """Evaluate if the application is running in an explicit production environment."""
+        return str(self.ENVIRONMENT).strip().lower() == "production"
+
+    @property
+    def session_epoch_dt(self) -> Optional[datetime]:
+        """Resolve AUTH_SESSION_EPOCH into a timezone-aware UTC datetime, or None if unset."""
+        return parse_session_epoch(self.AUTH_SESSION_EPOCH)
 
 
     model_config = SettingsConfigDict(

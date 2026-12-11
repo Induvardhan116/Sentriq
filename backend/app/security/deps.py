@@ -20,13 +20,14 @@ settings = get_settings()
 
 def get_verified_client_ip(request: Request) -> str:
     """Extract verified client IP address according to trusted proxy security policy."""
+    current_settings = get_settings()
     client_host = request.client.host if request.client else "127.0.0.1"
     headers_dict = dict(request.headers)
     return extract_client_ip(
         headers=headers_dict,
         client_host=client_host,
-        trusted_proxies=settings.TRUSTED_PROXIES,
-        trust_proxy_headers=settings.TRUST_PROXY_HEADERS,
+        trusted_proxies=current_settings.TRUSTED_PROXIES,
+        trust_proxy_headers=current_settings.TRUST_PROXY_HEADERS,
     )
 
 
@@ -35,6 +36,13 @@ async def get_current_user_and_session(
     db: AsyncSession = Depends(get_db),
 ) -> Tuple[User, UserSession]:
     """Dependency that authenticates the user exclusively via HttpOnly session cookies."""
+    if settings.is_production and not settings.AUTH_ENABLED:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication is currently disabled in production. Access to protected resources is denied.",
+            headers={"WWW-Authenticate": "Cookie"},
+        )
+
     cookie_token = request.cookies.get(settings.SESSION_COOKIE_NAME)
     if not cookie_token or not validate_session_token_format(cookie_token):
         raise HTTPException(
@@ -59,6 +67,17 @@ async def get_current_user_and_session(
             detail="Session is invalid, expired, or revoked.",
             headers={"WWW-Authenticate": "Cookie"},
         )
+
+    # Session Activation Epoch / Rollback Boundary Check
+    epoch_dt = settings.session_epoch_dt
+    if epoch_dt:
+        sess_created = session.created_at if session.created_at.tzinfo else session.created_at.replace(tzinfo=timezone.utc)
+        if sess_created < epoch_dt:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session is invalid, expired, or revoked.",
+                headers={"WWW-Authenticate": "Cookie"},
+            )
 
     user = session.user
     if not user or not user.is_active:
@@ -139,13 +158,27 @@ async def get_authenticated_user_or_dev_mode(
 ) -> Optional[User]:
     """Dependency for multi-tenant resource endpoints (projects, scans, findings).
 
-    Security Invariants (Phase 3.4):
-    - When AUTH_ENABLED=True: Strictly enforces user authentication. Any missing,
-      expired, or revoked session cookie immediately raises HTTP 401 Unauthorized.
-      Optional fallback is prohibited when auth is active.
-    - When AUTH_ENABLED=False: Preserves backward compatibility for local development.
-      Returns the authenticated User if a valid session exists, otherwise returns None.
+    Security Invariants:
+    - Production Environment: Fail-closed. Development-mode bypass is STRICTLY PROHIBITED.
+      If authentication is disabled in production (AUTH_ENABLED=False), all protected requests
+      raise HTTP 401 Unauthorized. If authentication is enabled, requests require a valid,
+      active, unexpired, non-revoked session cookie; otherwise HTTP 401 Unauthorized.
+    - Development / Testing Environment:
+      - If AUTH_ENABLED=True: Requires authenticated session cookie (HTTP 401 on missing/invalid).
+      - If AUTH_ENABLED=False: Backward-compatible local dev fallback. Returns authenticated User
+        if valid session cookie present, otherwise returns None.
     """
+    if settings.is_production:
+        if not settings.AUTH_ENABLED:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication is currently disabled in production. Access to protected resources is denied.",
+                headers={"WWW-Authenticate": "Cookie"},
+            )
+        user, _ = await get_current_user_and_session(request=request, db=db)
+        return user
+
+    # Non-production (development / test)
     if settings.AUTH_ENABLED:
         user, _ = await get_current_user_and_session(request=request, db=db)
         return user
@@ -164,15 +197,28 @@ async def require_verified_user(
     """Dependency that enforces email verification for protected operations.
 
     Security Guarantees:
-    - Verification status is verified directly against the database User entity.
-    - If AUTH_ENABLED is True:
-      - Unauthenticated requests raise HTTP 401 Unauthorized.
-      - Unverified users strictly raise HTTP 403 Forbidden.
-      - Returns verified User entity.
-    - If AUTH_ENABLED is False (local dev):
-      - If authenticated, unverified users strictly raise HTTP 403 Forbidden.
-      - If unauthenticated, allows local dev fallback (returns None).
+    - Production Environment: Development bypass is prohibited. If AUTH_ENABLED is False,
+      strictly raises HTTP 401 Unauthorized. If AUTH_ENABLED is True, requires authenticated
+      session and strictly verifies is_verified=True (HTTP 403 Forbidden if unverified).
+    - Development Environment: Allows local dev fallback (None) only if AUTH_ENABLED=False
+      and unauthenticated.
     """
+    if settings.is_production:
+        if not settings.AUTH_ENABLED:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication is currently disabled in production. Access to protected resources is denied.",
+                headers={"WWW-Authenticate": "Cookie"},
+            )
+        user, _ = await get_current_user_and_session(request=request, db=db)
+        if not user.is_verified:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Email verification required. Please verify your email address to access this feature.",
+            )
+        return user
+
+    # Non-production (development / test)
     if settings.AUTH_ENABLED:
         user, _ = await get_current_user_and_session(request=request, db=db)
         if not user.is_verified:
@@ -230,7 +276,7 @@ def verify_project_access(
             detail=detail_msg,
         )
 
-    if settings.AUTH_ENABLED:
+    if settings.is_production or settings.AUTH_ENABLED:
         if not user:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -293,22 +339,27 @@ async def require_csrf_if_auth_enabled(
     user: Optional[User] = Depends(get_authenticated_user_or_dev_mode),
 ) -> None:
     """Enforce CSRF validation for mutating requests when authentication is active."""
-    if settings.AUTH_ENABLED and request.method in ("POST", "PUT", "PATCH", "DELETE"):
+    if (settings.is_production or settings.AUTH_ENABLED) and request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        cookie_token = request.cookies.get(settings.SESSION_COOKIE_NAME)
+        if not cookie_token or not validate_session_token_format(cookie_token):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required. No valid session cookie found.",
+                headers={"WWW-Authenticate": "Cookie"},
+            )
+
         origin = request.headers.get("origin")
         referer = request.headers.get("referer")
-        if origin or referer:
-            if not validate_request_origin(origin, referer, settings.CORS_ORIGINS):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Cross-origin request rejected: Origin or Referer does not match allowed domains.",
-                )
+        if not validate_request_origin(origin, referer, settings.CORS_ORIGINS):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cross-origin request rejected: Origin or Referer does not match allowed domains.",
+            )
 
-        cookie_token = request.cookies.get(settings.SESSION_COOKIE_NAME)
-        if cookie_token and validate_session_token_format(cookie_token):
-            header_csrf = request.headers.get("x-csrf-token") or request.headers.get("X-CSRF-Token")
-            token_hash = hash_session_token(cookie_token)
-            if not verify_session_csrf_token(header_csrf, token_hash, settings.SECRET_KEY):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Invalid or missing anti-CSRF token.",
-                )
+        header_csrf = request.headers.get("x-csrf-token") or request.headers.get("X-CSRF-Token")
+        token_hash = hash_session_token(cookie_token)
+        if not verify_session_csrf_token(header_csrf, token_hash, settings.SECRET_KEY):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invalid or missing anti-CSRF token.",
+            )

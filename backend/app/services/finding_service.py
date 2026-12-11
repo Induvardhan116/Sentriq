@@ -96,7 +96,7 @@ class FindingService:
             )
 
             # 2. Strict Tenant Ownership Filtering
-            if settings.AUTH_ENABLED:
+            if settings.is_production or settings.AUTH_ENABLED:
                 if not user:
                     raise HTTPException(
                         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -240,7 +240,7 @@ class FindingService:
             )
 
             # Strict Tenant Isolation
-            if settings.AUTH_ENABLED:
+            if settings.is_production or settings.AUTH_ENABLED:
                 if not user:
                     raise HTTPException(
                         status_code=status.HTTP_401_UNAUTHORIZED,

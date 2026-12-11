@@ -6,6 +6,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import select, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.models.cloud_security import CloudAccount, CloudFinding
 from app.models.user import User
 from app.schemas.cloud_security import (
@@ -21,18 +22,32 @@ logger = logging.getLogger("sentriq.services.cloud_security")
 class CloudSecurityService:
     @staticmethod
     def _enforce_tenant_filter(query, user: Optional[User]):
-        """Enforce tenant isolation on cloud account queries."""
-        if user is None:
+        """Enforce fail-closed tenant isolation on cloud account queries."""
+        settings = get_settings()
+        if settings.is_production or settings.AUTH_ENABLED:
+            if user is None:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Authentication required. No valid session found.",
+                )
+            if not getattr(user, "is_superuser", False):
+                return query.where(CloudAccount.user_id == user.id)
             return query
-        if getattr(user, "is_superuser", False):
-            return query
-        return query.where(CloudAccount.user_id == user.id)
+        if user is not None and not getattr(user, "is_superuser", False):
+            return query.where(CloudAccount.user_id == user.id)
+        return query
 
     @classmethod
     async def create_account(
         cls, db: AsyncSession, payload: CloudAccountCreate, user: Optional[User]
     ) -> CloudAccount:
         """Register a new cloud account with masked credentials."""
+        settings = get_settings()
+        if (settings.is_production or settings.AUTH_ENABLED) and not user:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required. No valid session found.",
+            )
         user_id = user.id if user else None
         masked_role = mask_cloud_credential(payload.role_arn_or_ref)
 
@@ -112,6 +127,89 @@ class CloudSecurityService:
         await db.delete(account)
         await db.commit()
 
+    _VALID_CONFIG_SECTIONS = {"buckets", "iam", "security_groups", "supabase"}
+
+    @classmethod
+    def _validate_config_data(cls, config_data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Validate submitted cloud configuration snapshot; reject missing, empty, or malformed payloads."""
+        if config_data is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cloud configuration data (config_data) is required to run an assessment.",
+            )
+        if not isinstance(config_data, dict) or len(config_data) == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cloud configuration data (config_data) cannot be empty.",
+            )
+
+        unknown_keys = set(config_data.keys()) - cls._VALID_CONFIG_SECTIONS
+        if unknown_keys:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported cloud configuration section(s): {', '.join(sorted(unknown_keys))}.",
+            )
+
+        if "buckets" in config_data:
+            buckets = config_data["buckets"]
+            if not isinstance(buckets, list) or not all(isinstance(b, dict) for b in buckets):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid 'buckets' configuration: expected a list of resource objects.",
+                )
+
+        if "security_groups" in config_data:
+            sgs = config_data["security_groups"]
+            if not isinstance(sgs, list) or not all(isinstance(sg, dict) for sg in sgs):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid 'security_groups' configuration: expected a list of security group objects.",
+                )
+            for sg in sgs:
+                rules = sg.get("inbound_rules")
+                if rules is not None and (
+                    not isinstance(rules, list) or not all(isinstance(r, dict) for r in rules)
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Invalid 'security_groups.inbound_rules': expected a list of rule objects.",
+                    )
+
+        if "iam" in config_data:
+            iam = config_data["iam"]
+            if not isinstance(iam, dict):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid 'iam' configuration: expected an object.",
+                )
+            for list_key in ("policies", "access_keys"):
+                items = iam.get(list_key)
+                if items is not None and (
+                    not isinstance(items, list) or not all(isinstance(item, dict) for item in items)
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Invalid 'iam.{list_key}' configuration: expected a list of objects.",
+                    )
+
+        if "supabase" in config_data:
+            sb = config_data["supabase"]
+            if not isinstance(sb, dict):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid 'supabase' configuration: expected an object.",
+                )
+            tables = sb.get("tables")
+            if tables is not None and (
+                not isinstance(tables, list) or not all(isinstance(t, dict) for t in tables)
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid 'supabase.tables' configuration: expected a list of table objects.",
+                )
+
+        return config_data
+
     @classmethod
     async def scan_account(
         cls,
@@ -120,49 +218,9 @@ class CloudSecurityService:
         payload: CloudScanTrigger,
         user: Optional[User],
     ) -> CloudAccount:
-        """Run CSPM audit on cloud account using submitted or default baseline configuration."""
+        """Run CSPM audit on cloud account using explicitly submitted cloud configuration data."""
         account = await cls.get_account(db, account_id, user)
-
-        # Baseline demo configuration if none provided
-        config_data = payload.config_data or {
-            "buckets": [
-                {
-                    "name": f"{account.name.lower().replace(' ', '-')}-assets",
-                    "public_access_block": False,
-                    "is_public": True,
-                    "encryption_enabled": False,
-                    "versioning_enabled": False,
-                }
-            ],
-            "iam": {
-                "root_mfa_enabled": False,
-                "policies": [
-                    {
-                        "name": "AdministratorAccessUnscoped",
-                        "has_wildcard_admin": True,
-                    }
-                ],
-                "access_keys": [
-                    {"id": "AKIAIOSFODNN7EXAMPLE", "age_days": 120, "is_active": True}
-                ],
-            },
-            "security_groups": [
-                {
-                    "id": "sg-public-ingress",
-                    "inbound_rules": [
-                        {"cidr": "0.0.0.0/0", "from_port": 22, "to_port": 22},
-                        {"cidr": "0.0.0.0/0", "from_port": 5432, "to_port": 5432},
-                    ],
-                }
-            ],
-            "supabase": {
-                "tables": [
-                    {"name": "user_profiles", "rls_enabled": False},
-                    {"name": "billing_records", "rls_enabled": False},
-                ],
-                "ssl_enforced": False,
-            },
-        }
+        config_data = cls._validate_config_data(payload.config_data)
 
         # Clear existing open findings to refresh scan results
         await db.execute(
@@ -244,6 +302,12 @@ class CloudSecurityService:
         user: Optional[User],
     ) -> CloudFinding:
         """Triage finding status with mandatory justification for accepted risk or false positive."""
+        settings = get_settings()
+        if (settings.is_production or settings.AUTH_ENABLED) and not user:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required. No valid session found.",
+            )
         stmt = (
             select(CloudFinding)
             .join(CloudAccount)

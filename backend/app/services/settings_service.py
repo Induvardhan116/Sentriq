@@ -5,6 +5,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.models.user import User, UserSession
 from app.models.settings import UserSettings
 from app.schemas.settings import (
@@ -37,9 +38,21 @@ class SettingsService:
 
     @classmethod
     async def change_password(
-        cls, db: AsyncSession, user: User, payload: PasswordChangeRequest
-    ) -> Dict[str, str]:
-        """Validate existing password and update with strong hashed password."""
+        cls,
+        db: AsyncSession,
+        user: User,
+        payload: PasswordChangeRequest,
+        current_token_hash: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Validate existing password, update with strong hashed password, and atomically
+        revoke all other active (unrevoked, unexpired) sessions for the user.
+
+        Session preservation policy: When `current_token_hash` is supplied (authenticated
+        interactive password change), the caller's current session remains valid so they
+        are not unexpectedly logged out mid-workflow, while every other active session
+        (e.g., stolen or secondary browser sessions) is immediately invalidated.
+        """
         if not user.hashed_password:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -58,15 +71,34 @@ class SettingsService:
                 detail="New password must be at least 8 characters long.",
             )
 
+        now = datetime.now(timezone.utc)
         user.hashed_password = hash_password(payload.new_password)
+
+        revoke_conditions = [
+            UserSession.user_id == user.id,
+            UserSession.revoked_at.is_(None),
+            UserSession.expires_at > now,
+        ]
+        if current_token_hash:
+            revoke_conditions.append(UserSession.token_hash != current_token_hash)
+
+        revoke_result = await db.execute(
+            update(UserSession)
+            .where(*revoke_conditions)
+            .values(revoked_at=now)
+            .execution_options(synchronize_session="fetch")
+        )
         await db.commit()
-        return {"message": "Password changed successfully."}
+        return {
+            "message": "Password changed successfully. All other active sessions have been revoked.",
+            "revoked_other_sessions": int(revoke_result.rowcount or 0),
+        }
 
     @classmethod
     async def list_active_sessions(
         cls, db: AsyncSession, user: User, current_token_hash: Optional[str]
     ) -> List[UserSessionItem]:
-        """List active unrevoked and unexpired user sessions."""
+        """List active unrevoked, unexpired, and post-epoch user sessions."""
         now = datetime.now(timezone.utc)
         stmt = (
             select(UserSession)
@@ -77,6 +109,9 @@ class SettingsService:
             )
             .order_by(UserSession.created_at.desc())
         )
+        epoch_dt = get_settings().session_epoch_dt
+        if epoch_dt is not None:
+            stmt = stmt.where(UserSession.created_at >= epoch_dt)
         result = await db.execute(stmt)
         sessions = result.scalars().all()
 

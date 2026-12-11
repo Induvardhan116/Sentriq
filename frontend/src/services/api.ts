@@ -873,28 +873,57 @@ export async function updateCloudFindingStatus(
 // Reports and Export Engine
 // ---------------------------------------------------------
 
-export async function fetchReportSummary(): Promise<ReportSummaryResponse> {
-  const res = await secureFetch(apiUrl('/api/reports/summary'));
+export interface ReportFilterParams {
+  project_id?: string;
+  date_from?: string;
+  date_to?: string;
+}
+
+function appendReportFilters(query: URLSearchParams, filters?: ReportFilterParams): void {
+  if (!filters) return;
+  if (filters.project_id) query.set('project_id', filters.project_id);
+  if (filters.date_from) query.set('date_from', filters.date_from);
+  if (filters.date_to) query.set('date_to', filters.date_to);
+}
+
+export async function fetchReportSummary(filters?: ReportFilterParams): Promise<ReportSummaryResponse> {
+  const query = new URLSearchParams();
+  appendReportFilters(query, filters);
+  const qs = query.toString();
+  const url = qs ? `/api/reports/summary?${qs}` : '/api/reports/summary';
+  const res = await secureFetch(apiUrl(url));
   if (!res.ok) {
     throw await parseErrorResponse(res, `Failed to fetch report summary: ${res.statusText}`);
   }
   return res.json();
 }
 
-export function getExecutiveReportUrl(): string {
-  return apiUrl('/api/reports/executive');
+export function getExecutiveReportUrl(filters?: ReportFilterParams): string {
+  const query = new URLSearchParams();
+  appendReportFilters(query, filters);
+  const qs = query.toString();
+  return apiUrl(qs ? `/api/reports/executive?${qs}` : '/api/reports/executive');
 }
 
-export function getPdfExportUrl(reportType: string = 'executive'): string {
-  return apiUrl(`/api/reports/export/pdf?report_type=${encodeURIComponent(reportType)}`);
+export function getPdfExportUrl(reportType: string = 'executive', filters?: ReportFilterParams): string {
+  const query = new URLSearchParams();
+  query.set('report_type', reportType);
+  appendReportFilters(query, filters);
+  return apiUrl(`/api/reports/export/pdf?${query.toString()}`);
 }
 
-export function getFindingsCsvExportUrl(): string {
-  return apiUrl('/api/reports/export/csv');
+export function getFindingsCsvExportUrl(filters?: ReportFilterParams): string {
+  const query = new URLSearchParams();
+  appendReportFilters(query, filters);
+  const qs = query.toString();
+  return apiUrl(qs ? `/api/reports/export/csv?${qs}` : '/api/reports/export/csv');
 }
 
-export function getPostureJsonExportUrl(): string {
-  return apiUrl('/api/reports/export/json');
+export function getPostureJsonExportUrl(filters?: ReportFilterParams): string {
+  const query = new URLSearchParams();
+  appendReportFilters(query, filters);
+  const qs = query.toString();
+  return apiUrl(qs ? `/api/reports/export/json?${qs}` : '/api/reports/export/json');
 }
 
 export async function downloadAuthenticatedReport(url: string, filename: string): Promise<void> {

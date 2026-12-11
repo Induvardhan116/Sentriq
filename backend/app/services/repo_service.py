@@ -24,7 +24,7 @@ class RepoService:
     def _apply_tenant_isolation(cls, stmt, user: Optional[User]):
         """Filter queries by tenant ownership when auth is active."""
         settings = get_settings()
-        if settings.AUTH_ENABLED:
+        if settings.is_production or settings.AUTH_ENABLED:
             if not user:
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
@@ -42,6 +42,12 @@ class RepoService:
         user: Optional[User],
     ) -> Repository:
         """Register a new code repository with SSRF validation on the clone URL."""
+        settings = get_settings()
+        if (settings.is_production or settings.AUTH_ENABLED) and not user:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required. No valid session found.",
+            )
         # 1. SSRF Safety Check on Clone URL
         is_valid, err, normalized_url = validate_target_url(payload.clone_url)
         if not is_valid:
@@ -272,9 +278,19 @@ class RepoService:
             )
 
         # Enforce tenant isolation on finding's parent repository
-        repo = finding.scan.repository
         settings = get_settings()
-        if settings.AUTH_ENABLED and user and not user.is_superuser:
+        if (settings.is_production or settings.AUTH_ENABLED) and not user:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required. No valid session found.",
+            )
+        repo = finding.scan.repository if finding.scan else None
+        if not repo:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Finding not found or access denied.",
+            )
+        if (settings.is_production or settings.AUTH_ENABLED) and user and not user.is_superuser:
             if repo.owner_id != user.id:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,

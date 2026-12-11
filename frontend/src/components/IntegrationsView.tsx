@@ -647,7 +647,16 @@ export const IntegrationsView: React.FC = () => {
               gap: '10px',
             }}
           >
-            {siemEvents.map((ev, idx) => (
+            {loadingSiem && siemEvents.length === 0 ? (
+              <div style={{ padding: '24px', textAlign: 'center', color: 'var(--text-muted)', fontFamily: 'inherit' }}>
+                Loading SIEM events...
+              </div>
+            ) : siemEvents.length === 0 ? (
+              <div style={{ padding: '28px 16px', textAlign: 'center', color: 'var(--text-muted)', fontFamily: 'inherit' }}>
+                No security events recorded yet. Run a website scan to stream CEF telemetry.
+              </div>
+            ) : (
+            siemEvents.map((ev, idx) => (
               <div
                 key={idx}
                 style={{
@@ -684,7 +693,8 @@ export const IntegrationsView: React.FC = () => {
                   {copiedIndex === idx ? <CheckCircle2 size={13} /> : <Copy size={13} />}
                 </button>
               </div>
-            ))}
+            ))
+            )}
           </div>
         </div>
       )}

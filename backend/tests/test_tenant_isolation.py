@@ -406,9 +406,30 @@ async def test_superuser_can_access_and_manage_all_tenant_resources(async_client
     assert super_patch.status_code == 200
     assert super_patch.json()["status"] == "in_progress"
 
-    # Superuser deletes project -> 200
-    super_del = await async_client.delete(
+    # Superuser deletion of audited project preserves immutable audit history (409 Conflict)
+    super_del_audited = await async_client.delete(
         f"/api/projects/{proj_id}",
+        headers=make_auth_headers(super_csrf),
+        cookies=make_auth_cookies(super_token),
+    )
+    assert super_del_audited.status_code == 409
+
+    # Superuser can delete another tenant's project that has no immutable audit history -> 200
+    clean_proj_resp = await async_client.post(
+        "/api/projects",
+        json={
+            "name": "Tenant A Clean Project",
+            "target_url": "https://tenant-a-clean.example.com",
+            "authorization_confirmed": True,
+        },
+        headers=make_auth_headers(csrf_a),
+        cookies=make_auth_cookies(token_a),
+    )
+    assert clean_proj_resp.status_code == 201
+    clean_proj_id = clean_proj_resp.json()["id"]
+
+    super_del = await async_client.delete(
+        f"/api/projects/{clean_proj_id}",
         headers=make_auth_headers(super_csrf),
         cookies=make_auth_cookies(super_token),
     )

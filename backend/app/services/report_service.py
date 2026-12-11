@@ -1,16 +1,19 @@
 import csv
+import html
 import io
 import json
 import logging
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any, List
+from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.models.project import Project
 from app.models.finding import Finding
 from app.models.scan import Scan
-from app.models.repository import Repository, RepoFinding
+from app.models.repository import Repository, RepoScan, RepoFinding
 from app.models.api_security import ApiSpec, ApiFinding
 from app.models.cloud_security import CloudAccount, CloudFinding
 from app.models.user import User
@@ -47,19 +50,66 @@ def sanitize_csv_cell(value: Any) -> Any:
     return value
 
 
+def parse_report_date_filter(val: Optional[str], end_of_day: bool = False) -> Optional[datetime]:
+    """Parse optional ISO-8601 date or datetime query parameter into a UTC datetime."""
+    if not val or not val.strip():
+        return None
+    raw = val.strip()
+    try:
+        iso_candidate = raw.replace("Z", "+00:00") if raw.endswith("Z") else raw
+        dt = datetime.fromisoformat(iso_candidate)
+        if len(raw) == 10 and end_of_day:
+            dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999)
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid date filter '{raw}'. Expected YYYY-MM-DD or ISO-8601 datetime.",
+        ) from exc
+
+
 class ReportService:
     @classmethod
     async def gather_tenant_data(
-        cls, db: AsyncSession, user: Optional[User]
+        cls,
+        db: AsyncSession,
+        user: Optional[User],
+        project_id: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Aggregate all security assets and findings for the tenant."""
         user_id = user.id if user else None
         is_super = getattr(user, "is_superuser", False) if user else False
+        settings = get_settings()
+
+        if (settings.is_production or settings.AUTH_ENABLED) and not user:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required. No valid session found.",
+            )
+
+        dt_from = parse_report_date_filter(date_from, end_of_day=False)
+        dt_to = parse_report_date_filter(date_to, end_of_day=True)
+        if dt_from and dt_to and dt_from > dt_to:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="'date_from' must not be later than 'date_to'.",
+            )
+
+        def apply_date_window(stmt, col):
+            if dt_from is not None:
+                stmt = stmt.where(col >= dt_from)
+            if dt_to is not None:
+                stmt = stmt.where(col <= dt_to)
+            return stmt
 
         # 1. Projects & Findings
         p_stmt = select(Project)
         if not is_super and user_id:
             p_stmt = p_stmt.where(Project.owner_id == user_id)
+        if project_id:
+            p_stmt = p_stmt.where(Project.id == project_id)
         p_res = await db.execute(p_stmt)
         projects = list(p_res.scalars().all())
         project_ids = [p.id for p in projects]
@@ -74,7 +124,10 @@ class ReportService:
             proj_to_name = {p.id: p.name for p in projects}
 
             if scan_ids:
-                f_stmt = select(Finding).where(Finding.scan_id.in_(scan_ids))
+                f_stmt = apply_date_window(
+                    select(Finding).where(Finding.scan_id.in_(scan_ids)),
+                    Finding.created_at,
+                )
                 f_res = await db.execute(f_stmt)
                 for f in f_res.scalars().all():
                     proj_id = scan_to_proj.get(f.scan_id)
@@ -91,80 +144,104 @@ class ReportService:
                         "created_at": f.created_at.isoformat() if f.created_at else "",
                     })
 
-        # 2. Repositories
-        r_stmt = select(Repository)
-        if not is_super and user_id:
-            r_stmt = r_stmt.where(Repository.owner_id == user_id)
-        r_res = await db.execute(r_stmt)
-        repos = list(r_res.scalars().all())
-        repo_ids = [r.id for r in repos]
+        # 2. Repositories (skip unrelated asset classes when scoping strictly to a web project_id)
+        repos: List[Repository] = []
+        if not project_id:
+            r_stmt = select(Repository)
+            if not is_super and user_id:
+                r_stmt = r_stmt.where(Repository.owner_id == user_id)
+            r_res = await db.execute(r_stmt)
+            repos = list(r_res.scalars().all())
+            repo_ids = [r.id for r in repos]
+            repo_to_name = {r.id: r.name for r in repos}
 
-        if repo_ids:
-            rf_stmt = select(RepoFinding).where(RepoFinding.repo_id.in_(repo_ids))
-            rf_res = await db.execute(rf_stmt)
-            for rf in rf_res.scalars().all():
-                all_findings.append({
-                    "id": rf.id,
-                    "source": f"Repo ({rf.scan_type.upper()})",
-                    "asset_name": next((r.name for r in repos if r.id == rf.repo_id), "Unknown"),
-                    "title": rf.title,
-                    "severity": rf.severity,
-                    "category": f"Code-{rf.scan_type}",
-                    "risk_score": rf.risk_score,
-                    "status": rf.status,
-                    "remediation": rf.remediation,
-                    "created_at": rf.created_at.isoformat() if rf.created_at else "",
-                })
+            if repo_ids:
+                rs_stmt = select(RepoScan).where(RepoScan.repository_id.in_(repo_ids))
+                rs_res = await db.execute(rs_stmt)
+                repo_scans = list(rs_res.scalars().all())
+                scan_to_repo = {rs.id: rs.repository_id for rs in repo_scans}
+                repo_scan_ids = list(scan_to_repo.keys())
+
+                if repo_scan_ids:
+                    rf_stmt = apply_date_window(
+                        select(RepoFinding).where(RepoFinding.scan_id.in_(repo_scan_ids)),
+                        RepoFinding.created_at,
+                    )
+                    rf_res = await db.execute(rf_stmt)
+                    for rf in rf_res.scalars().all():
+                        repo_id = scan_to_repo.get(rf.scan_id)
+                        all_findings.append({
+                            "id": rf.id,
+                            "source": f"Repo ({rf.scan_type.upper()})",
+                            "asset_name": repo_to_name.get(repo_id, "Unknown"),
+                            "title": rf.title,
+                            "severity": rf.severity,
+                            "category": f"Code-{rf.scan_type}",
+                            "risk_score": rf.risk_score,
+                            "status": rf.status,
+                            "remediation": rf.remediation,
+                            "created_at": rf.created_at.isoformat() if rf.created_at else "",
+                        })
 
         # 3. API Specs
-        a_stmt = select(ApiSpec)
-        if not is_super and user_id:
-            a_stmt = a_stmt.where(ApiSpec.owner_id == user_id)
-        a_res = await db.execute(a_stmt)
-        specs = list(a_res.scalars().all())
-        spec_ids = [s.id for s in specs]
+        specs: List[ApiSpec] = []
+        if not project_id:
+            a_stmt = select(ApiSpec)
+            if not is_super and user_id:
+                a_stmt = a_stmt.where(ApiSpec.owner_id == user_id)
+            a_res = await db.execute(a_stmt)
+            specs = list(a_res.scalars().all())
+            spec_ids = [s.id for s in specs]
 
-        if spec_ids:
-            af_stmt = select(ApiFinding).where(ApiFinding.spec_id.in_(spec_ids))
-            af_res = await db.execute(af_stmt)
-            for af in af_res.scalars().all():
-                all_findings.append({
-                    "id": af.id,
-                    "source": "API Security",
-                    "asset_name": next((s.title for s in specs if s.id == af.spec_id), "Unknown"),
-                    "title": af.title,
-                    "severity": af.severity,
-                    "category": af.owasp_category,
-                    "risk_score": af.risk_score,
-                    "status": af.status,
-                    "remediation": af.remediation,
-                    "created_at": af.created_at.isoformat() if af.created_at else "",
-                })
+            if spec_ids:
+                af_stmt = apply_date_window(
+                    select(ApiFinding).where(ApiFinding.spec_id.in_(spec_ids)),
+                    ApiFinding.created_at,
+                )
+                af_res = await db.execute(af_stmt)
+                for af in af_res.scalars().all():
+                    all_findings.append({
+                        "id": af.id,
+                        "source": "API Security",
+                        "asset_name": next((s.title for s in specs if s.id == af.spec_id), "Unknown"),
+                        "title": af.title,
+                        "severity": af.severity,
+                        "category": af.owasp_category,
+                        "risk_score": af.risk_score,
+                        "status": af.status,
+                        "remediation": af.remediation,
+                        "created_at": af.created_at.isoformat() if af.created_at else "",
+                    })
 
         # 4. Cloud Accounts
-        c_stmt = select(CloudAccount)
-        if not is_super and user_id:
-            c_stmt = c_stmt.where(CloudAccount.user_id == user_id)
-        c_res = await db.execute(c_stmt)
-        accounts = list(c_res.scalars().all())
-        account_ids = [acc.id for acc in accounts]
+        accounts: List[CloudAccount] = []
+        if not project_id:
+            c_stmt = select(CloudAccount)
+            if not is_super and user_id:
+                c_stmt = c_stmt.where(CloudAccount.user_id == user_id)
+            c_res = await db.execute(c_stmt)
+            accounts = list(c_res.scalars().all())
+            account_ids = [acc.id for acc in accounts]
 
-        if account_ids:
-            cf_stmt = select(CloudFinding).where(CloudFinding.account_id.in_(account_ids))
-            cf_res = await db.execute(cf_stmt)
-            for cf in cf_res.scalars().all():
-                all_findings.append({
-                    "id": cf.id,
-                    "source": f"Cloud ({cf.service.upper()})",
-                    "asset_name": next((acc.name for acc in accounts if acc.id == cf.account_id), "Unknown"),
-                    "title": cf.title,
-                    "severity": cf.severity,
-                    "category": cf.benchmark_ref,
-                    "risk_score": cf.risk_score,
-                    "status": cf.status,
-                    "remediation": cf.remediation,
-                    "created_at": cf.created_at.isoformat() if cf.created_at else "",
-                })
+            if account_ids:
+                cf_stmt = apply_date_window(
+                    select(CloudFinding).where(CloudFinding.account_id.in_(account_ids)),
+                    CloudFinding.created_at,
+                )
+                cf_res = await db.execute(cf_stmt)
+                for cf in cf_res.scalars().all():
+                    all_findings.append({
+                        "id": cf.id,
+                        "source": f"Cloud ({cf.service.upper()})",
+                        "asset_name": next((acc.name for acc in accounts if acc.id == cf.account_id), "Unknown"),
+                        "title": cf.title,
+                        "severity": cf.severity,
+                        "category": cf.benchmark_ref,
+                        "risk_score": cf.risk_score,
+                        "status": cf.status,
+                        "remediation": cf.remediation,
+                        "created_at": cf.created_at.isoformat() if cf.created_at else "",
+                    })
 
         # Summary Counts
         open_findings = [f for f in all_findings if f["status"] == "open"]
@@ -209,10 +286,17 @@ class ReportService:
 
     @classmethod
     async def generate_findings_csv(
-        cls, db: AsyncSession, user: Optional[User]
+        cls,
+        db: AsyncSession,
+        user: Optional[User],
+        project_id: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
     ) -> str:
         """Produce UTF-8 CSV string with BOM for spreadsheet export."""
-        data = await cls.gather_tenant_data(db, user)
+        data = await cls.gather_tenant_data(
+            db, user, project_id=project_id, date_from=date_from, date_to=date_to
+        )
         output = io.StringIO()
         # Add UTF-8 BOM
         output.write("\ufeff")
@@ -249,10 +333,17 @@ class ReportService:
 
     @classmethod
     async def generate_posture_json(
-        cls, db: AsyncSession, user: Optional[User]
+        cls,
+        db: AsyncSession,
+        user: Optional[User],
+        project_id: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Produce full JSON cybersecurity posture package."""
-        data = await cls.gather_tenant_data(db, user)
+        data = await cls.gather_tenant_data(
+            db, user, project_id=project_id, date_from=date_from, date_to=date_to
+        )
         data["compliance_mappings"] = {
             "owasp_top_10_web": {
                 "covered_categories": ["A01:Broken-Access-Control", "A02:Cryptographic-Failures", "A05:Security-Misconfiguration"],
@@ -271,21 +362,36 @@ class ReportService:
 
     @classmethod
     async def generate_report_pdf(
-        cls, db: AsyncSession, user: Optional[User], report_type: str = "executive"
+        cls,
+        db: AsyncSession,
+        user: Optional[User],
+        report_type: str = "executive",
+        project_id: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
     ) -> bytes:
         """Produce authentic downloadable multi-page PDF security report."""
         from app.services.pdf_generator import SentriqPdfReportBuilder
-        data = await cls.gather_tenant_data(db, user)
+        data = await cls.gather_tenant_data(
+            db, user, project_id=project_id, date_from=date_from, date_to=date_to
+        )
         return SentriqPdfReportBuilder.generate_report(data, report_type)
 
     @classmethod
     async def generate_executive_html(
-        cls, db: AsyncSession, user: Optional[User]
+        cls,
+        db: AsyncSession,
+        user: Optional[User],
+        project_id: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
     ) -> str:
         """Produce standalone printable executive security report with print styling."""
-        data = await cls.gather_tenant_data(db, user)
+        data = await cls.gather_tenant_data(
+            db, user, project_id=project_id, date_from=date_from, date_to=date_to
+        )
 
-        # Build findings table rows
+        # Build findings table rows with strict HTML escaping
         rows_html = ""
         for f in data["findings"][:30]:  # Top 30 findings in executive summary
             sev_color = "#ef4444" if f["severity"] == "critical" else "#f97316" if f["severity"] == "high" else "#eab308" if f["severity"] == "medium" else "#3b82f6"
@@ -293,13 +399,13 @@ class ReportService:
             <tr>
               <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; font-weight: 600;">
                 <span style="display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: bold; background: {sev_color}22; color: {sev_color};">
-                  {f["severity"].upper()}
+                  {html.escape(str(f["severity"]).upper())}
                 </span>
               </td>
-              <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; font-size: 13px; font-weight: 600;">{f["title"]}</td>
-              <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; font-size: 12px; color: #64748b;">{f["asset_name"]} ({f["source"]})</td>
-              <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; font-size: 12px;">{f["category"]}</td>
-              <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; font-size: 12px; text-transform: uppercase;">{f["status"]}</td>
+              <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; font-size: 13px; font-weight: 600;">{html.escape(str(f["title"]))}</td>
+              <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; font-size: 12px; color: #64748b;">{html.escape(str(f["asset_name"]))} ({html.escape(str(f["source"]))})</td>
+              <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; font-size: 12px;">{html.escape(str(f["category"]))}</td>
+              <td style="padding: 10px 12px; border-bottom: 1px solid #e2e8f0; font-size: 12px; text-transform: uppercase;">{html.escape(str(f["status"]))}</td>
             </tr>
             """
 
@@ -426,8 +532,8 @@ class ReportService:
     <div style="text-align: right;">
       <span class="badge">CONFIDENTIAL EXECUTIVE REPORT</span>
       <div style="font-size: 12px; color: #64748b; margin-top: 6px;">
-        Generated: {data["generated_at"]}<br>
-        Tenant: {data["tenant_email"]}
+        Generated: {html.escape(str(data["generated_at"]))}<br>
+        Tenant: {html.escape(str(data["tenant_email"]))}
       </div>
     </div>
   </div>

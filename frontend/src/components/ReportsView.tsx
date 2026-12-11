@@ -9,6 +9,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import {
+  fetchProjects,
   fetchReportSummary,
   getExecutiveReportUrl,
   getPdfExportUrl,
@@ -18,6 +19,7 @@ import {
   fetchAuthenticatedReportHtml,
   isAuthStatusError,
 } from '../services/api';
+import type { Project } from '../types/project';
 import { ReportSummaryResponse } from '../types/report';
 import { AuthRequiredState } from './AuthRequiredState';
 import { useAuth } from '../context/AuthContext';
@@ -31,6 +33,23 @@ export const ReportsView: React.FC = () => {
   const [authDisabledError, setAuthDisabledError] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedReportType, setSelectedReportType] = useState<string>('executive');
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [projectFilter, setProjectFilter] = useState<string>('');
+  const [dateFrom, setDateFrom] = useState<string>('');
+  const [dateTo, setDateTo] = useState<string>('');
+
+  const activeFilters = {
+    project_id: projectFilter || undefined,
+    date_from: dateFrom || undefined,
+    date_to: dateTo || undefined,
+  };
+
+  useEffect(() => {
+    if (authStatus !== 'authenticated') return;
+    fetchProjects()
+      .then(setProjects)
+      .catch(() => setProjects([]));
+  }, [authStatus]);
 
   const loadSummary = useCallback(async () => {
     if (authStatus === 'loading') return;
@@ -47,7 +66,11 @@ export const ReportsView: React.FC = () => {
       setError(null);
       setAuthBlocked(false);
       setAuthDisabledError(false);
-      const data = await fetchReportSummary();
+      const data = await fetchReportSummary({
+        project_id: projectFilter || undefined,
+        date_from: dateFrom || undefined,
+        date_to: dateTo || undefined,
+      });
       setSummary(data);
     } catch (err) {
       const status = (err as { status?: number })?.status;
@@ -60,7 +83,7 @@ export const ReportsView: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [authStatus]);
+  }, [authStatus, projectFilter, dateFrom, dateTo]);
 
   useEffect(() => {
     loadSummary();
@@ -72,7 +95,7 @@ export const ReportsView: React.FC = () => {
     try {
       setExporting('html');
       setError(null);
-      const html = await fetchAuthenticatedReportHtml(getExecutiveReportUrl());
+      const html = await fetchAuthenticatedReportHtml(getExecutiveReportUrl(activeFilters));
       const blob = new Blob([html], { type: 'text/html' });
       const blobUrl = URL.createObjectURL(blob);
 
@@ -106,7 +129,7 @@ export const ReportsView: React.FC = () => {
       setExporting('pdf');
       setError(null);
       await downloadAuthenticatedReport(
-        getPdfExportUrl(target),
+        getPdfExportUrl(target, activeFilters),
         `sentriq-${target}-report.pdf`
       );
     } catch (err) {
@@ -121,7 +144,7 @@ export const ReportsView: React.FC = () => {
       setExporting('csv');
       setError(null);
       await downloadAuthenticatedReport(
-        getFindingsCsvExportUrl(),
+        getFindingsCsvExportUrl(activeFilters),
         'sentriq-findings-export.csv'
       );
     } catch (err) {
@@ -136,7 +159,7 @@ export const ReportsView: React.FC = () => {
       setExporting('json');
       setError(null);
       await downloadAuthenticatedReport(
-        getPostureJsonExportUrl(),
+        getPostureJsonExportUrl(activeFilters),
         'sentriq-posture-bundle.json'
       );
     } catch (err) {
@@ -202,6 +225,92 @@ export const ReportsView: React.FC = () => {
         />
       ) : (
       <>
+      {/* Report Scope & Date Range Filters */}
+      <div
+        className="surface-card"
+        style={{
+          padding: '14px 18px',
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
+          gap: '12px',
+          alignItems: 'end',
+        }}
+      >
+        <div>
+          <label
+            htmlFor="report-project-filter"
+            style={{ display: 'block', fontSize: '0.72rem', color: 'var(--text-muted)', marginBottom: '4px', textTransform: 'uppercase', fontWeight: 600 }}
+          >
+            Project Scope
+          </label>
+          <select
+            id="report-project-filter"
+            value={projectFilter}
+            onChange={(e) => setProjectFilter(e.target.value)}
+            className="input-field"
+            style={{ width: '100%', fontSize: '0.82rem', padding: '7px 10px' }}
+          >
+            <option value="">All Monitored Assets</option>
+            {projects.map((proj) => (
+              <option key={proj.id} value={proj.id}>
+                {proj.name}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div>
+          <label
+            htmlFor="report-date-from"
+            style={{ display: 'block', fontSize: '0.72rem', color: 'var(--text-muted)', marginBottom: '4px', textTransform: 'uppercase', fontWeight: 600 }}
+          >
+            From Date
+          </label>
+          <input
+            id="report-date-from"
+            type="date"
+            value={dateFrom}
+            onChange={(e) => setDateFrom(e.target.value)}
+            className="input-field"
+            style={{ width: '100%', fontSize: '0.82rem', padding: '7px 10px', boxSizing: 'border-box' }}
+          />
+        </div>
+
+        <div>
+          <label
+            htmlFor="report-date-to"
+            style={{ display: 'block', fontSize: '0.72rem', color: 'var(--text-muted)', marginBottom: '4px', textTransform: 'uppercase', fontWeight: 600 }}
+          >
+            To Date
+          </label>
+          <input
+            id="report-date-to"
+            type="date"
+            value={dateTo}
+            onChange={(e) => setDateTo(e.target.value)}
+            className="input-field"
+            style={{ width: '100%', fontSize: '0.82rem', padding: '7px 10px', boxSizing: 'border-box' }}
+          />
+        </div>
+
+        {(projectFilter || dateFrom || dateTo) && (
+          <div>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => {
+                setProjectFilter('');
+                setDateFrom('');
+                setDateTo('');
+              }}
+              style={{ width: '100%', fontSize: '0.8rem', padding: '8px 12px' }}
+            >
+              Clear Filters
+            </button>
+          </div>
+        )}
+      </div>
+
       {/* 3 Main Export Action Cards */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '16px' }}>
         {/* Card 1: Downloadable PDF */}

@@ -1,3 +1,4 @@
+import asyncio
 import hmac
 import hashlib
 import json
@@ -12,11 +13,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import httpx
 import httpcore
 
+from app.config import get_settings
 from app.models.integration import WebhookEndpoint, ScanSchedule
 from app.models.user import User
 from app.models.finding import Finding
 from app.models.project import Project
 from app.models.scan import Scan
+from app.models.repository import Repository
+from app.models.cloud_security import CloudAccount
 from app.schemas.integration import (
     WebhookCreate,
     WebhookResponse,
@@ -39,11 +43,34 @@ def mask_secret(secret: str) -> str:
 
 
 class IntegrationService:
+    @staticmethod
+    def _enforce_tenant_filter(stmt, owner_col, user: Optional[User]):
+        """Enforce fail-closed tenant ownership filter on integration queries."""
+        settings = get_settings()
+        if settings.is_production or settings.AUTH_ENABLED:
+            if not user:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Authentication required. No valid session found.",
+                )
+            if not getattr(user, "is_superuser", False):
+                stmt = stmt.where(owner_col == user.id)
+            return stmt
+        if user and not getattr(user, "is_superuser", False):
+            stmt = stmt.where(owner_col == user.id)
+        return stmt
+
     @classmethod
     async def create_webhook(
         cls, db: AsyncSession, payload: WebhookCreate, user: Optional[User]
     ) -> WebhookResponse:
         """Register a new outbound webhook with SSRF validation."""
+        settings = get_settings()
+        if (settings.is_production or settings.AUTH_ENABLED) and not user:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required. No valid session found.",
+            )
         # SSRF Security Validation
         is_valid, err_reason, normalized_url = validate_target_url(payload.target_url)
         if not is_valid:
@@ -88,8 +115,7 @@ class IntegrationService:
     ) -> List[WebhookResponse]:
         """List webhooks for tenant with masked secrets."""
         stmt = select(WebhookEndpoint).order_by(WebhookEndpoint.created_at.desc())
-        if user and not getattr(user, "is_superuser", False):
-            stmt = stmt.where(WebhookEndpoint.user_id == user.id)
+        stmt = cls._enforce_tenant_filter(stmt, WebhookEndpoint.user_id, user)
 
         result = await db.execute(stmt)
         endpoints = result.scalars().all()
@@ -116,8 +142,7 @@ class IntegrationService:
     ) -> None:
         """Delete webhook endpoint ensuring tenant authorization."""
         stmt = select(WebhookEndpoint).where(WebhookEndpoint.id == webhook_id)
-        if user and not getattr(user, "is_superuser", False):
-            stmt = stmt.where(WebhookEndpoint.user_id == user.id)
+        stmt = cls._enforce_tenant_filter(stmt, WebhookEndpoint.user_id, user)
 
         result = await db.execute(stmt)
         ep = result.scalar_one_or_none()
@@ -136,8 +161,7 @@ class IntegrationService:
     ) -> WebhookTestResult:
         """Dispatch test notification with HMAC-SHA256 signature."""
         stmt = select(WebhookEndpoint).where(WebhookEndpoint.id == webhook_id)
-        if user and not getattr(user, "is_superuser", False):
-            stmt = stmt.where(WebhookEndpoint.user_id == user.id)
+        stmt = cls._enforce_tenant_filter(stmt, WebhookEndpoint.user_id, user)
 
         result = await db.execute(stmt)
         ep = result.scalar_one_or_none()
@@ -243,7 +267,45 @@ class IntegrationService:
     async def create_schedule(
         cls, db: AsyncSession, payload: ScanScheduleCreate, user: Optional[User]
     ) -> ScanScheduleResponse:
-        """Register a recurring automated scan schedule."""
+        """Register a recurring automated scan schedule after verifying target ownership."""
+        settings = get_settings()
+        if (settings.is_production or settings.AUTH_ENABLED) and not user:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required. No valid session found.",
+            )
+
+        target_type = payload.target_type.strip().lower()
+        is_super = getattr(user, "is_superuser", False) if user else False
+
+        # Verify target resource exists and belongs to caller (prevents cross-tenant schedule IDOR)
+        if target_type == "project":
+            t_stmt = select(Project).where(Project.id == payload.target_id)
+            if (settings.is_production or settings.AUTH_ENABLED or user) and not is_super and user:
+                t_stmt = t_stmt.where(Project.owner_id == user.id)
+            target_obj = (await db.execute(t_stmt)).scalar_one_or_none()
+        elif target_type == "repository":
+            t_stmt = select(Repository).where(Repository.id == payload.target_id)
+            if (settings.is_production or settings.AUTH_ENABLED or user) and not is_super and user:
+                t_stmt = t_stmt.where(Repository.owner_id == user.id)
+            target_obj = (await db.execute(t_stmt)).scalar_one_or_none()
+        elif target_type == "cloud_account":
+            t_stmt = select(CloudAccount).where(CloudAccount.id == payload.target_id)
+            if (settings.is_production or settings.AUTH_ENABLED or user) and not is_super and user:
+                t_stmt = t_stmt.where(CloudAccount.user_id == user.id)
+            target_obj = (await db.execute(t_stmt)).scalar_one_or_none()
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported schedule target_type '{payload.target_type}'.",
+            )
+
+        if not target_obj:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Target resource not found or access denied.",
+            )
+
         user_id = user.id if user else None
         now = datetime.now(timezone.utc)
 
@@ -253,7 +315,7 @@ class IntegrationService:
         schedule = ScanSchedule(
             id=str(uuid.uuid4()),
             user_id=user_id,
-            target_type=payload.target_type,
+            target_type=target_type,
             target_id=payload.target_id,
             target_name=payload.target_name.strip(),
             frequency=payload.frequency,
@@ -285,8 +347,7 @@ class IntegrationService:
     ) -> List[ScanScheduleResponse]:
         """List active schedules for tenant."""
         stmt = select(ScanSchedule).order_by(ScanSchedule.created_at.desc())
-        if user and not getattr(user, "is_superuser", False):
-            stmt = stmt.where(ScanSchedule.user_id == user.id)
+        stmt = cls._enforce_tenant_filter(stmt, ScanSchedule.user_id, user)
 
         result = await db.execute(stmt)
         schedules = result.scalars().all()
@@ -313,8 +374,7 @@ class IntegrationService:
     ) -> None:
         """Delete recurring schedule ensuring tenant isolation."""
         stmt = select(ScanSchedule).where(ScanSchedule.id == schedule_id)
-        if user and not getattr(user, "is_superuser", False):
-            stmt = stmt.where(ScanSchedule.user_id == user.id)
+        stmt = cls._enforce_tenant_filter(stmt, ScanSchedule.user_id, user)
 
         result = await db.execute(stmt)
         schedule = result.scalar_one_or_none()
@@ -333,8 +393,7 @@ class IntegrationService:
     ) -> Dict[str, Any]:
         """Trigger immediate execution of a scheduled recurring scan and advance next_run_at."""
         stmt = select(ScanSchedule).where(ScanSchedule.id == schedule_id)
-        if user and not getattr(user, "is_superuser", False):
-            stmt = stmt.where(ScanSchedule.user_id == user.id)
+        stmt = cls._enforce_tenant_filter(stmt, ScanSchedule.user_id, user)
 
         result = await db.execute(stmt)
         schedule = result.scalar_one_or_none()
@@ -349,15 +408,57 @@ class IntegrationService:
         schedule.last_run_at = now
         schedule.next_run_at = now + delta
 
-        await db.commit()
-        await db.refresh(schedule)
+        triggered_scan_id: Optional[str] = None
+        triggered_scan_status: Optional[str] = None
+        target_type = schedule.target_type.lower()
+
+        if target_type == "project":
+            is_super = getattr(user, "is_superuser", False) if user else False
+            p_stmt = select(Project).where(Project.id == schedule.target_id)
+            if user and not is_super:
+                p_stmt = p_stmt.where(Project.owner_id == user.id)
+            project = (await db.execute(p_stmt)).scalar_one_or_none()
+            if not project:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Scheduled target project no longer exists or access is denied.",
+                )
+            if not project.authorization_confirmed:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Scanning unauthorized project targets is prohibited.",
+                )
+
+            scan = Scan(
+                project_id=project.id,
+                target_url=project.target_url,
+                status="queued",
+            )
+            db.add(scan)
+            await db.commit()
+            await db.refresh(scan)
+            await db.refresh(schedule)
+            triggered_scan_id = scan.id
+            triggered_scan_status = scan.status
+
+            from app.api.projects import run_scan_background
+            asyncio.create_task(run_scan_background(scan.id, scan.target_url))
+        else:
+            await db.commit()
+            await db.refresh(schedule)
 
         logger.info("Executed scheduled scan [%s] for %s target: %s", schedule.id, schedule.target_type, schedule.target_name)
         return {
-            "message": f"Scheduled {schedule.frequency} scan executed successfully for {schedule.target_name}.",
+            "message": (
+                f"Queued {schedule.frequency} website assessment for {schedule.target_name}."
+                if triggered_scan_id
+                else f"Scheduled {schedule.frequency} checkpoint recorded for {schedule.target_name}."
+            ),
             "schedule_id": schedule.id,
             "target_type": schedule.target_type,
             "target_id": schedule.target_id,
+            "scan_id": triggered_scan_id,
+            "scan_status": triggered_scan_status,
             "last_run_at": schedule.last_run_at.isoformat() if schedule.last_run_at else None,
             "next_run_at": schedule.next_run_at.isoformat() if schedule.next_run_at else None,
         }
@@ -367,6 +468,12 @@ class IntegrationService:
         cls, db: AsyncSession, user: Optional[User]
     ) -> List[SiemLogItem]:
         """Format vulnerability findings into Common Event Format (CEF) and JSON for SIEM tools."""
+        settings = get_settings()
+        if (settings.is_production or settings.AUTH_ENABLED) and not user:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required. No valid session found.",
+            )
         user_id = user.id if user else None
         is_super = getattr(user, "is_superuser", False) if user else False
 
@@ -408,20 +515,5 @@ class IntegrationService:
                             cef_string=cef,
                         )
                     )
-
-        # Baseline demo event if none found
-        if not events:
-            now_iso = datetime.now(timezone.utc).isoformat()
-            events.append(
-                SiemLogItem(
-                    timestamp=now_iso,
-                    event_id=str(uuid.uuid4()),
-                    severity="INFO",
-                    source="Sentriq ASPM SIEM",
-                    asset="Security Perimeter",
-                    message="All monitored systems operational with zero open alerts.",
-                    cef_string=f"CEF:0|Sentriq|ASPM|1.0|System|Security Baseline Established|1|src=CorePlatform msg=Operational",
-                )
-            )
 
         return events

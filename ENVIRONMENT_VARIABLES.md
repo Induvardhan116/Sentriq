@@ -44,10 +44,9 @@ The backend loads configuration via `pydantic-settings` in `backend/app/config.p
 
 | Variable | Type | Default Value | Production Recommended | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `COOKIE_SECURE` | boolean | `false` | `true` | Enforces the `Secure` attribute on cookies so they are only transmitted over TLS/HTTPS. |
-| `COOKIE_HTTPONLY` | boolean | `true` | `true` | Enforces `HttpOnly` to prevent JavaScript from reading session cookies, preventing XSS-based session hijacking. |
-| `COOKIE_SAMESITE` | string | `lax` | `none` | Cross-site cookie attribute. For cross-domain architecture (Vercel to Render), `none` is required along with `COOKIE_SECURE=true`. |
-| `COOKIE_DOMAIN` | string | `null` | `null` | Optional cookie domain constraint. Keep `null` unless sharing cookies across subdomains of the same apex domain. |
+| `SESSION_COOKIE_SECURE` | boolean | `false` | `true` | Enforces the `Secure` attribute on cookies (automatically forced `true` in production when auth is enabled). |
+| `SESSION_COOKIE_SAMESITE` | string | `lax` | `lax` | Same-site cookie attribute (`lax` or `strict` only; never weakened to `none` thanks to Vercel `/api` same-origin rewrites). |
+| `AUTH_SESSION_EPOCH` | string / float | `null` | ISO / Unix timestamp | Rejects any session created prior to the configured timestamp; set alongside `revoke_active_sessions_atomically()` during auth toggles. |
 
 ### 1.5 CORS (Cross-Origin Resource Sharing)
 
@@ -64,7 +63,7 @@ The backend loads configuration via `pydantic-settings` in `backend/app/config.p
 | `EMAIL_FROM` | string | `noreply@sentriq.local` | `security@sentriq.io` | Sender email address appearing in transactional messages. |
 | `GITHUB_CLIENT_ID` | string | `null` | `Iv...` | GitHub OAuth application client ID for social single sign-on. |
 | `GITHUB_CLIENT_SECRET` | string | `null` | `...` | GitHub OAuth application client secret. Strictly confidential. |
-| `GITHUB_REDIRECT_URI` | string | `null` | `https://sentriq.onrender.com/api/auth/github/callback` | Callback URI registered in the GitHub OAuth application settings. |
+| `GITHUB_REDIRECT_URI` | string | `null` | `https://sentriq-rouge.vercel.app/api/auth/github/callback` | Same-origin proxy callback URI registered in the GitHub OAuth application settings. |
 
 ### 1.7 Scanner Engine & Rate Limiting
 
@@ -84,7 +83,7 @@ Vite exposes environment variables prefixed with `VITE_` to client-side code via
 
 | Variable | Default Value | Production Value | Description |
 | :--- | :--- | :--- | :--- |
-| `VITE_API_BASE_URL` | `http://localhost:8000` | `https://sentriq.onrender.com` | Base target URL where client Axios requests and PDF export triggers are sent. |
+| `VITE_API_BASE_URL` | `(empty)` | `(empty)` | Leave unset/empty so requests route through same-origin `/api/*` (Vite proxy in dev, Vercel `/api/:path*` rewrite in prod). |
 | `VITE_APP_ENV` | `development` | `production` | Environment flag used for UI badges and debugging tools. |
 
 ---

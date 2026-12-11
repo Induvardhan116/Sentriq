@@ -110,6 +110,12 @@ class UserResponse(BaseModel):
     csrf_token: Optional[str] = Field(
         None, description="Session-bound anti-CSRF token held in React memory"
     )
+    verification_email_sent: bool = Field(
+        True, description="Whether initial verification email dispatch succeeded"
+    )
+    verification_delivery_warning: Optional[str] = Field(
+        None, description="Warning if verification email could not be delivered"
+    )
 
 
 class CSRFTokenResponse(BaseModel):

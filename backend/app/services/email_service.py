@@ -358,13 +358,14 @@ class EmailService:
         verification_link = f"{base_url}/#/verify-email?token={raw_token}"
         subject = f"Verify your {settings.APP_NAME} account"
 
-        # Record in test outbox for test assertions & local inspection
-        test_outbox.record(
-            to_email=to_email,
-            subject=subject,
-            link=verification_link,
-            raw_token=raw_token,
-        )
+        # Record in test outbox ONLY in non-production environments (never store plaintext tokens in production)
+        if not settings.is_production:
+            test_outbox.record(
+                to_email=to_email,
+                subject=subject,
+                link=verification_link,
+                raw_token=raw_token,
+            )
 
         domain = to_email.split("@")[-1] if "@" in to_email else "unknown"
         html_body = _build_verification_email_html(verification_link, settings.APP_NAME)
@@ -404,13 +405,14 @@ class EmailService:
         reset_link = f"{base_url}/#/reset-password?token={raw_token}"
         subject = f"Reset your {settings.APP_NAME} password"
 
-        # Record in test outbox for test assertions & local inspection
-        test_outbox.record(
-            to_email=to_email,
-            subject=subject,
-            link=reset_link,
-            raw_token=raw_token,
-        )
+        # Record in test outbox ONLY in non-production environments (never store plaintext tokens in production)
+        if not settings.is_production:
+            test_outbox.record(
+                to_email=to_email,
+                subject=subject,
+                link=reset_link,
+                raw_token=raw_token,
+            )
 
         domain = to_email.split("@")[-1] if "@" in to_email else "unknown"
         html_body = _build_password_reset_email_html(reset_link, settings.APP_NAME)

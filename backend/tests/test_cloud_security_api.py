@@ -81,10 +81,25 @@ async def test_create_and_scan_cloud_account(async_client: AsyncClient):
     assert "****" in account_data["role_arn_or_ref"]
     account_id = account_data["id"]
 
-    # Trigger CSPM scan
+    # Trigger CSPM scan with explicit cloud configuration snapshot
+    valid_config = {
+        "buckets": [
+            {
+                "name": "prod-assets-bucket",
+                "public_access_block": False,
+                "is_public": True,
+                "encryption_enabled": False,
+                "versioning_enabled": False,
+            }
+        ],
+        "iam": {
+            "root_mfa_enabled": False,
+            "policies": [{"name": "WildcardAdmin", "has_wildcard_admin": True}],
+        },
+    }
     scan_res = await async_client.post(
         f"/api/cloud-security/accounts/{account_id}/scan",
-        json={},
+        json={"config_data": valid_config},
         headers=tenant["headers"],
         cookies=tenant["cookies"],
     )
@@ -93,6 +108,7 @@ async def test_create_and_scan_cloud_account(async_client: AsyncClient):
     assert scanned_account["last_scanned_at"] is not None
     assert scanned_account["posture_score"] < 100
     assert scanned_account["findings_count"] > 0
+    assert scanned_account["audit_mode"] == "Configuration Snapshot Audit"
 
     # Fetch findings
     findings_res = await async_client.get(
@@ -164,12 +180,26 @@ async def test_cloud_finding_triage(async_client: AsyncClient):
     )
     account_id = create_res.json()["id"]
 
-    await async_client.post(
+    scan_res = await async_client.post(
         f"/api/cloud-security/accounts/{account_id}/scan",
-        json={},
+        json={
+            "config_data": {
+                "buckets": [
+                    {
+                        "name": "triage-bucket",
+                        "public_access_block": False,
+                        "is_public": True,
+                        "encryption_enabled": True,
+                        "sse_algorithm": "AES256",
+                        "versioning_enabled": True,
+                    }
+                ]
+            }
+        },
         headers=tenant["headers"],
         cookies=tenant["cookies"],
     )
+    assert scan_res.status_code == 200
 
     findings_res = await async_client.get(
         f"/api/cloud-security/accounts/{account_id}/findings",
@@ -201,3 +231,103 @@ async def test_cloud_finding_triage(async_client: AsyncClient):
     assert ok_res.status_code == 200
     assert ok_res.json()["status"] == "accepted_risk"
     assert "VP of Engineering" in ok_res.json()["justification"]
+
+
+@pytest.mark.asyncio
+async def test_cloud_scan_config_validation_no_demo_fallback(async_client: AsyncClient):
+    """Scanning without real config_data, with empty config_data, or with invalid schema must fail 400 and never persist synthetic findings."""
+    tenant = await create_test_tenant("cspm_strict_val@sentriq.io")
+
+    create_res = await async_client.post(
+        "/api/cloud-security/accounts",
+        json={
+            "provider": "aws",
+            "name": "Strict Validation Account",
+            "account_identifier": "111222333444",
+            "role_arn_or_ref": "arn:aws:iam::111222333444:role/AuditRole",
+            "region": "us-west-2",
+        },
+        headers=tenant["headers"],
+        cookies=tenant["cookies"],
+    )
+    assert create_res.status_code == 201
+    account_id = create_res.json()["id"]
+
+    # 1. Missing config_data (no body / null config_data) -> 400
+    missing_res = await async_client.post(
+        f"/api/cloud-security/accounts/{account_id}/scan",
+        json={},
+        headers=tenant["headers"],
+        cookies=tenant["cookies"],
+    )
+    assert missing_res.status_code == 400
+    assert "required" in missing_res.json()["detail"].lower()
+
+    # 2. Empty config_data ({}) -> 400
+    empty_res = await async_client.post(
+        f"/api/cloud-security/accounts/{account_id}/scan",
+        json={"config_data": {}},
+        headers=tenant["headers"],
+        cookies=tenant["cookies"],
+    )
+    assert empty_res.status_code == 400
+    assert "empty" in empty_res.json()["detail"].lower()
+
+    # 3. Invalid schema / unsupported section & wrong type -> 400
+    unknown_section_res = await async_client.post(
+        f"/api/cloud-security/accounts/{account_id}/scan",
+        json={"config_data": {"unsupported_key": [{"id": "x"}]}},
+        headers=tenant["headers"],
+        cookies=tenant["cookies"],
+    )
+    assert unknown_section_res.status_code == 400
+
+    malformed_type_res = await async_client.post(
+        f"/api/cloud-security/accounts/{account_id}/scan",
+        json={"config_data": {"buckets": "not-a-list"}},
+        headers=tenant["headers"],
+        cookies=tenant["cookies"],
+    )
+    assert malformed_type_res.status_code == 400
+
+    # Ensure zero synthetic findings or fake scan timestamp were saved
+    acc_res = await async_client.get(
+        f"/api/cloud-security/accounts/{account_id}",
+        cookies=tenant["cookies"],
+    )
+    assert acc_res.status_code == 200
+    assert acc_res.json()["last_scanned_at"] is None
+    assert acc_res.json()["findings_count"] == 0
+
+    findings_res = await async_client.get(
+        f"/api/cloud-security/accounts/{account_id}/findings",
+        cookies=tenant["cookies"],
+    )
+    assert findings_res.status_code == 200
+    assert findings_res.json() == []
+
+    # 4. Valid clean configuration -> 200 with 0 findings and 100 posture score
+    clean_res = await async_client.post(
+        f"/api/cloud-security/accounts/{account_id}/scan",
+        json={
+            "config_data": {
+                "buckets": [
+                    {
+                        "name": "hardened-bucket",
+                        "public_access_block": True,
+                        "is_public": False,
+                        "encryption_enabled": True,
+                        "sse_algorithm": "aws:kms",
+                        "versioning_enabled": True,
+                    }
+                ],
+                "iam": {"root_mfa_enabled": True, "policies": [], "access_keys": []},
+            }
+        },
+        headers=tenant["headers"],
+        cookies=tenant["cookies"],
+    )
+    assert clean_res.status_code == 200
+    assert clean_res.json()["posture_score"] == 100
+    assert clean_res.json()["findings_count"] == 0
+    assert clean_res.json()["last_scanned_at"] is not None

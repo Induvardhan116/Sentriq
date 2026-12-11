@@ -28,22 +28,37 @@ def clear_outbox():
 # =====================================================================
 
 @pytest.mark.asyncio
-async def test_registration_defaults_to_unverified_and_dispatches_email(async_client: AsyncClient):
-    """New registrations must default to is_verified=False and dispatch an initial verification token."""
+async def test_registration_defaults_to_unverified_and_dispatches_email(async_client: AsyncClient, monkeypatch):
+    """In production, new registrations must default to is_verified=False and dispatch a verification token via Resend."""
+    import re
+    from unittest.mock import patch
+
+    cur = get_settings()
+    monkeypatch.setattr(cur, "ENVIRONMENT", "production")
+    monkeypatch.setattr(cur, "RESEND_API_KEY", "re_test_prod_key")
+    captured_links: list[str] = []
+
+    async def fake_deliver(to_email, subject, html_content, text_content, **kwargs):
+        captured_links.append(text_content)
+        return True
+
     email = f"unverified_{uuid.uuid4().hex[:8]}@sentriq.io"
-    resp = await async_client.post(
-        "/api/auth/register",
-        json={"email": email, "password": "SecurePassword123!", "full_name": "New User"},
-        headers={"Origin": "http://localhost:5173"},
-    )
+    with patch("app.services.email_service._deliver_via_resend", new=fake_deliver):
+        resp = await async_client.post(
+            "/api/auth/register",
+            json={"email": email, "password": "SecurePassword123!", "full_name": "New User"},
+            headers={"Origin": "http://localhost:5173"},
+        )
     assert resp.status_code == 201
     data = resp.json()
     assert data["email"] == email
-    assert data["is_verified"] is False, "New registrations must default to is_verified=False"
-
-    # Verify that initial verification email was queued in outbox
-    token = test_outbox.get_latest_token_for(email)
-    assert token is not None
+    assert data["is_verified"] is False, "Production registrations must default to is_verified=False"
+    assert data["verification_email_sent"] is True
+    assert test_outbox.get_latest_token_for(email) is None, "Production must never store plaintext tokens in test_outbox"
+    assert len(captured_links) == 1
+    m = re.search(r"verify-email\?token=([A-Za-z0-9_-]+)", captured_links[0])
+    assert m is not None
+    token = m.group(1)
     assert len(token) >= 32
 
     # Verify that token hash (not raw token) is in the database
@@ -58,17 +73,119 @@ async def test_registration_defaults_to_unverified_and_dispatches_email(async_cl
 
 
 @pytest.mark.asyncio
-async def test_confirm_email_verification_success_and_replay_rejection(async_client: AsyncClient):
-    """Valid verification token marks user verified; replaying consumed token is rejected."""
-    email = f"verify_{uuid.uuid4().hex[:8]}@sentriq.io"
+async def test_registration_auto_verifies_in_development_without_sending_email(async_client: AsyncClient, monkeypatch):
+    """In development, registration marks account verified automatically and allows full project/workspace access without email verification."""
+    monkeypatch.setattr(get_settings(), "ENVIRONMENT", "development")
+    email = f"dev_autoverify_{uuid.uuid4().hex[:8]}@sentriq.io"
+    password = "SecurePassword123!"
+
     reg_resp = await async_client.post(
         "/api/auth/register",
-        json={"email": email, "password": "SecurePassword123!"},
+        json={"email": email, "password": password, "full_name": "Dev Auto User"},
         headers={"Origin": "http://localhost:5173"},
     )
     assert reg_resp.status_code == 201
-    raw_token = test_outbox.get_latest_token_for(email)
-    assert raw_token is not None
+    data = reg_resp.json()
+    assert data["email"] == email
+    assert data["is_verified"] is True, "Development registrations must be automatically verified"
+    assert data["verification_email_sent"] is False
+    assert data["verification_delivery_warning"] is None
+    assert test_outbox.get_latest_token_for(email) is None
+
+    async with AsyncSessionLocal() as session:
+        user = await session.scalar(select(User).where(User.email == email))
+        assert user is not None
+        assert user.is_verified is True
+        token_record = await session.scalar(
+            select(EmailVerificationToken).where(EmailVerificationToken.user_id == user.id)
+        )
+        assert token_record is None
+
+    # Password validation and authentication remain strictly enforced
+    bad_login = await async_client.post(
+        "/api/auth/login",
+        json={"email": email, "password": "WrongPassword123!"},
+        headers={"Origin": "http://localhost:5173"},
+    )
+    assert bad_login.status_code == 401
+
+    login_resp = await async_client.post(
+        "/api/auth/login",
+        json={"email": email, "password": password},
+        headers={"Origin": "http://localhost:5173"},
+    )
+    assert login_resp.status_code == 200
+    assert login_resp.json()["is_verified"] is True
+    cookie = login_resp.cookies.get(settings.SESSION_COOKIE_NAME)
+    csrf = login_resp.json()["csrf_token"]
+    cookies = {settings.SESSION_COOKIE_NAME: cookie}
+    headers = {"Origin": "http://localhost:5173", "X-CSRF-Token": csrf}
+
+    # CSRF protection and session authentication remain strictly enforced
+    no_csrf_resp = await async_client.post(
+        "/api/projects",
+        json={"name": "No CSRF", "target_url": "https://example.com", "authorization_confirmed": True},
+        cookies=cookies,
+        headers={"Origin": "http://localhost:5173"},
+    )
+    assert no_csrf_resp.status_code == 403
+
+    async_client.cookies.clear()
+    unauth_resp = await async_client.post(
+        "/api/projects",
+        json={"name": "No Session", "target_url": "https://example.com", "authorization_confirmed": True},
+        headers={"Origin": "http://localhost:5173"},
+    )
+    assert unauth_resp.status_code == 401
+
+    # Verified dev user can immediately create projects and access authenticated workspace features
+    proj_resp = await async_client.post(
+        "/api/projects",
+        json={"name": "Dev Verified Project", "target_url": "https://example.com", "authorization_confirmed": True},
+        cookies=cookies,
+        headers=headers,
+    )
+    assert proj_resp.status_code == 201
+
+    ws_create = await async_client.post(
+        "/api/workspaces",
+        json={"name": "Dev Security Workspace"},
+        cookies=cookies,
+        headers=headers,
+    )
+    assert ws_create.status_code == 201
+
+    ws_list = await async_client.get("/api/workspaces", cookies=cookies)
+    assert ws_list.status_code == 200
+    assert len(ws_list.json()) >= 1
+
+
+@pytest.mark.asyncio
+async def test_confirm_email_verification_success_and_replay_rejection(async_client: AsyncClient, monkeypatch):
+    """Valid verification token marks user verified; replaying consumed token is rejected."""
+    import re
+    from unittest.mock import patch
+
+    cur = get_settings()
+    monkeypatch.setattr(cur, "ENVIRONMENT", "production")
+    monkeypatch.setattr(cur, "RESEND_API_KEY", "re_test_prod_key")
+    captured_links: list[str] = []
+
+    async def fake_deliver(to_email, subject, html_content, text_content, **kwargs):
+        captured_links.append(text_content)
+        return True
+
+    email = f"verify_{uuid.uuid4().hex[:8]}@sentriq.io"
+    with patch("app.services.email_service._deliver_via_resend", new=fake_deliver):
+        reg_resp = await async_client.post(
+            "/api/auth/register",
+            json={"email": email, "password": "SecurePassword123!"},
+            headers={"Origin": "http://localhost:5173"},
+        )
+    assert reg_resp.status_code == 201
+    m = re.search(r"verify-email\?token=([A-Za-z0-9_-]+)", captured_links[0])
+    assert m is not None
+    raw_token = m.group(1)
 
     # Confirm verification
     confirm_resp = await async_client.post(
@@ -96,14 +213,20 @@ async def test_confirm_email_verification_success_and_replay_rejection(async_cli
 
 
 @pytest.mark.asyncio
-async def test_verify_email_resend_cooldown_rate_limit(async_client: AsyncClient):
+async def test_verify_email_resend_cooldown_rate_limit(async_client: AsyncClient, monkeypatch):
     """Requesting verification email enforces 120-second cooldown rate limiting."""
+    from unittest.mock import AsyncMock, patch
+
+    cur = get_settings()
+    monkeypatch.setattr(cur, "ENVIRONMENT", "production")
+    monkeypatch.setattr(cur, "RESEND_API_KEY", "re_test_prod_key")
     email = f"cooldown_{uuid.uuid4().hex[:8]}@sentriq.io"
-    reg_resp = await async_client.post(
-        "/api/auth/register",
-        json={"email": email, "password": "SecurePassword123!"},
-        headers={"Origin": "http://localhost:5173"},
-    )
+    with patch("app.services.email_service._deliver_via_resend", new=AsyncMock(return_value=True)):
+        reg_resp = await async_client.post(
+            "/api/auth/register",
+            json={"email": email, "password": "SecurePassword123!"},
+            headers={"Origin": "http://localhost:5173"},
+        )
     assert reg_resp.status_code == 201
 
     # Immediate second request should be rejected by cooldown rate limiter (429)
@@ -398,3 +521,132 @@ async def test_two_account_tenant_isolation_projects_scans_findings(async_client
         headers={"Origin": "http://localhost:5173", "X-CSRF-Token": csrf_a},
     )
     assert mutate_finding.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_registration_ip_rate_limiting_enforced(async_client: AsyncClient, monkeypatch):
+    """Per-IP registration rate limiter blocks flooding from a single client IP with 429 and Retry-After."""
+    current = get_settings()
+    monkeypatch.setattr(current, "TRUST_PROXY_HEADERS", True)
+    monkeypatch.setattr(current, "TRUSTED_PROXIES", ["127.0.0.1", "::1"])
+
+    attacker_ip = "198.51.100.77"
+    other_ip = "203.0.113.88"
+
+    for idx in range(5):
+        resp = await async_client.post(
+            "/api/auth/register",
+            json={
+                "email": f"ratelimit_{idx}_{uuid.uuid4().hex[:6]}@sentriq.io",
+                "password": "StrongPassword123!",
+                "full_name": f"User {idx}",
+            },
+            headers={
+                "Origin": "http://localhost:5173",
+                "X-Forwarded-For": attacker_ip,
+            },
+        )
+        assert resp.status_code == 201
+
+    # 6th attempt from same IP must return 429 Too Many Requests with Retry-After
+    blocked = await async_client.post(
+        "/api/auth/register",
+        json={
+            "email": f"ratelimit_blocked_{uuid.uuid4().hex[:6]}@sentriq.io",
+            "password": "StrongPassword123!",
+            "full_name": "Blocked User",
+        },
+        headers={
+            "Origin": "http://localhost:5173",
+            "X-Forwarded-For": attacker_ip,
+        },
+    )
+    assert blocked.status_code == 429
+    assert int(blocked.headers["Retry-After"]) >= 60
+    assert "too many registration attempts" in blocked.json()["detail"].lower()
+
+    # Different client IP remains unaffected
+    unrelated = await async_client.post(
+        "/api/auth/register",
+        json={
+            "email": f"ratelimit_clean_{uuid.uuid4().hex[:6]}@sentriq.io",
+            "password": "StrongPassword123!",
+            "full_name": "Clean User",
+        },
+        headers={
+            "Origin": "http://localhost:5173",
+            "X-Forwarded-For": other_ip,
+        },
+    )
+    assert unrelated.status_code == 201
+
+
+@pytest.mark.asyncio
+async def test_registration_email_delivery_failure_handled(async_client: AsyncClient, monkeypatch):
+    """When initial verification email delivery fails in production, /register must flag the warning and drop undelivered tokens."""
+    from unittest.mock import AsyncMock, patch
+
+    monkeypatch.setattr(get_settings(), "ENVIRONMENT", "production")
+    email = f"fail_reg_{uuid.uuid4().hex[:8]}@sentriq.io"
+    with patch("app.services.email_service.EmailService.send_verification_email", new=AsyncMock(return_value=False)):
+        resp = await async_client.post(
+            "/api/auth/register",
+            json={"email": email, "password": "SecurePassword123!", "full_name": "Fail Mail User"},
+            headers={"Origin": "http://localhost:5173"},
+        )
+
+    assert resp.status_code == 201
+    data = resp.json()
+    assert data["verification_email_sent"] is False
+    assert data["verification_delivery_warning"] is not None
+    assert "could not be delivered" in data["verification_delivery_warning"].lower()
+
+    async with AsyncSessionLocal() as session:
+        token_count = await session.scalar(
+            select(EmailVerificationToken).where(EmailVerificationToken.user_id == data["id"])
+        )
+        assert token_count is None
+
+
+@pytest.mark.asyncio
+async def test_verify_email_request_delivery_failure_returns_503_and_allows_retry(async_client: AsyncClient, monkeypatch):
+    """When verification resend fails in production, endpoint returns 503 and deletes the undelivered token so immediate retry succeeds."""
+    from unittest.mock import AsyncMock, patch
+    from sqlalchemy import delete
+
+    monkeypatch.setattr(get_settings(), "ENVIRONMENT", "production")
+    email = f"fail_resend_{uuid.uuid4().hex[:8]}@sentriq.io"
+    reg = await async_client.post(
+        "/api/auth/register",
+        json={"email": email, "password": "SecurePassword123!", "full_name": "Retry Mail User"},
+        headers={"Origin": "http://localhost:5173"},
+    )
+    assert reg.status_code == 201
+    user_id = reg.json()["id"]
+
+    # Remove initial registration token so cooldown isn't active from /register
+    async with AsyncSessionLocal() as session:
+        await session.execute(
+            delete(EmailVerificationToken).where(EmailVerificationToken.user_id == user_id)
+        )
+        await session.commit()
+
+    with patch("app.services.email_service.EmailService.send_verification_email", new=AsyncMock(return_value=False)):
+        fail_resp = await async_client.post(
+            "/api/auth/verify-email/request",
+            json={"email": email},
+            headers={"Origin": "http://localhost:5173"},
+        )
+    assert fail_resp.status_code == 503
+    assert "unable to send verification email" in fail_resp.json()["detail"].lower()
+
+    # Immediate retry when email provider recovers must succeed (not trapped in 120s cooldown)
+    from unittest.mock import AsyncMock
+    with patch("app.services.email_service.EmailService.send_verification_email", new=AsyncMock(return_value=True)) as mock_send:
+        retry_resp = await async_client.post(
+            "/api/auth/verify-email/request",
+            json={"email": email},
+            headers={"Origin": "http://localhost:5173"},
+        )
+        assert retry_resp.status_code == 200
+        mock_send.assert_awaited_once()

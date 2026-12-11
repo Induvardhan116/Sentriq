@@ -321,3 +321,130 @@ async def test_export_csv_formula_injection_sanitization(async_client: AsyncClie
 
     # Verify standard safe text is not mangled
     assert "Standard safe remediation" in csv_text
+
+
+@pytest.mark.asyncio
+async def test_reports_include_repository_findings_and_filters(async_client: AsyncClient):
+    """Reports must join RepoFinding via RepoScan safely, support project/date filters, and escape HTML."""
+    from app.models.repository import Repository, RepoScan, RepoFinding
+
+    tenant = await create_test_tenant("repo_report_user@sentriq.io")
+    old_dt = datetime.now(timezone.utc) - timedelta(days=20)
+    recent_dt = datetime.now(timezone.utc) - timedelta(days=1)
+
+    async with AsyncSessionLocal() as session:
+        proj = Project(
+            id=str(uuid.uuid4()),
+            owner_id=tenant["id"],
+            name="XSS <script>alert(1)</script> Portal",
+            target_url="https://example.com/",
+            authorization_confirmed=True,
+        )
+        session.add(proj)
+        await session.flush()
+
+        scan = Scan(
+            id=str(uuid.uuid4()),
+            project_id=proj.id,
+            target_url=proj.target_url,
+            overall_score=75,
+            status="completed",
+        )
+        session.add(scan)
+        await session.flush()
+
+        session.add(
+            Finding(
+                id=str(uuid.uuid4()),
+                scan_id=scan.id,
+                title="Reflected <b>Finding</b>",
+                description="Desc",
+                severity="high",
+                category="headers",
+                risk_score=75,
+                status="open",
+                created_at=recent_dt,
+            )
+        )
+
+        repo = Repository(
+            id=str(uuid.uuid4()),
+            owner_id=tenant["id"],
+            name="Backend Service Repo",
+            full_name="org/backend-service",
+            clone_url="https://example.com/org/backend.git",
+        )
+        session.add(repo)
+        await session.flush()
+
+        repo_scan = RepoScan(
+            id=str(uuid.uuid4()),
+            repository_id=repo.id,
+            branch="main",
+            status="completed",
+            posture_score=60,
+        )
+        session.add(repo_scan)
+        await session.flush()
+
+        session.add(
+            RepoFinding(
+                id=str(uuid.uuid4()),
+                scan_id=repo_scan.id,
+                scan_type="secret",
+                title="Exposed AWS Credential",
+                description="Hardcoded secret key",
+                severity="critical",
+                risk_score=95,
+                file_path="config.py",
+                rule_id="SEC-AWS-001",
+                status="open",
+                created_at=old_dt,
+            )
+        )
+        await session.commit()
+
+    # 1. Unfiltered summary includes BOTH project finding and repo finding (no AttributeError on RepoFinding.repo_id)
+    sum_all = await async_client.get("/api/reports/summary", cookies=tenant["cookies"])
+    assert sum_all.status_code == 200
+    all_data = sum_all.json()
+    assert all_data["assets"]["repos_count"] == 1
+    assert all_data["findings_summary"]["total"] == 2
+    titles = [f["title"] for f in all_data["findings"]]
+    assert "Exposed AWS Credential" in titles
+    assert "Reflected <b>Finding</b>" in titles
+
+    # 2. Executive HTML escapes untrusted characters (XSS defense)
+    exec_res = await async_client.get("/api/reports/executive", cookies=tenant["cookies"])
+    assert exec_res.status_code == 200
+    assert "<script>alert(1)</script>" not in exec_res.text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in exec_res.text
+
+    # 3. Date filter excludes 20-day-old repo finding
+    date_from = (datetime.now(timezone.utc) - timedelta(days=5)).date().isoformat()
+    sum_recent = await async_client.get(
+        f"/api/reports/summary?date_from={date_from}",
+        cookies=tenant["cookies"],
+    )
+    assert sum_recent.status_code == 200
+    recent_titles = [f["title"] for f in sum_recent.json()["findings"]]
+    assert recent_titles == ["Reflected <b>Finding</b>"]
+
+    # 4. Project scope filter returns only matching web project findings
+    sum_proj = await async_client.get(
+        f"/api/reports/summary?project_id={proj.id}",
+        cookies=tenant["cookies"],
+    )
+    assert sum_proj.status_code == 200
+    assert sum_proj.json()["assets"]["projects_count"] == 1
+    assert sum_proj.json()["assets"]["repos_count"] == 0
+    assert len(sum_proj.json()["findings"]) == 1
+
+    # 5. CSV & PDF export succeed with repo findings present
+    csv_res = await async_client.get("/api/reports/export/csv", cookies=tenant["cookies"])
+    assert csv_res.status_code == 200
+    assert "Exposed AWS Credential" in csv_res.text
+
+    pdf_res = await async_client.get("/api/reports/export/pdf?report_type=repo", cookies=tenant["cookies"])
+    assert pdf_res.status_code == 200
+    assert pdf_res.content.startswith(b"%PDF-1.4")

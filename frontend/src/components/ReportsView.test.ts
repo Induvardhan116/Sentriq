@@ -34,6 +34,24 @@ describe('Reports & Compliance Export: State and Export URLs', () => {
     assert.ok(jsonUrl.includes('/api/reports/export/json'), 'JSON export URL must hit /api/reports/export/json');
   });
 
+  it('appends optional project_id and date filters to report export URLs', () => {
+    const filters = {
+      project_id: 'proj-123',
+      date_from: '2026-11-01',
+      date_to: '2026-11-30',
+    };
+    const execUrl = getExecutiveReportUrl(filters);
+    const pdfUrl = getPdfExportUrl('executive', filters);
+    const csvUrl = getFindingsCsvExportUrl(filters);
+    const jsonUrl = getPostureJsonExportUrl(filters);
+
+    for (const url of [execUrl, pdfUrl, csvUrl, jsonUrl]) {
+      assert.ok(url.includes('project_id=proj-123'));
+      assert.ok(url.includes('date_from=2026-11-01'));
+      assert.ok(url.includes('date_to=2026-11-30'));
+    }
+  });
+
   it('correctly calculates total monitored assets and renders posture grade', () => {
     const mock = new ReportsStateMock();
     const sampleSummary: ReportSummaryResponse = {

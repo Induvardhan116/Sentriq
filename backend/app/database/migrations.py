@@ -1056,4 +1056,29 @@ def run_migrations(connection) -> None:
     connection.execute(text("CREATE INDEX IF NOT EXISTS ix_workspace_audit_logs_actor_id ON workspace_audit_logs(actor_id)"))
     connection.execute(text("CREATE INDEX IF NOT EXISTS ix_workspace_audit_logs_action ON workspace_audit_logs(action)"))
 
+    if "registration_attempts" not in tables:
+        logger.info("Migrating database: creating 'registration_attempts' table and indexes.")
+        if dialect_name == "sqlite":
+            connection.execute(text("""
+                CREATE TABLE IF NOT EXISTS registration_attempts (
+                    id VARCHAR(36) PRIMARY KEY,
+                    ip_address VARCHAR(45) NOT NULL,
+                    email VARCHAR(255),
+                    attempted_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """))
+        else:
+            connection.execute(text("""
+                CREATE TABLE IF NOT EXISTS registration_attempts (
+                    id VARCHAR(36) PRIMARY KEY,
+                    ip_address VARCHAR(45) NOT NULL,
+                    email VARCHAR(255),
+                    attempted_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """))
+
+    connection.execute(text("CREATE INDEX IF NOT EXISTS ix_registration_attempts_ip_address ON registration_attempts(ip_address)"))
+    connection.execute(text("CREATE INDEX IF NOT EXISTS ix_registration_attempts_attempted_at ON registration_attempts(attempted_at)"))
+    connection.execute(text("CREATE INDEX IF NOT EXISTS ix_registration_attempts_ip_attempted_at ON registration_attempts(ip_address, attempted_at)"))
+
     logger.info("Database schema migrations completed successfully.")

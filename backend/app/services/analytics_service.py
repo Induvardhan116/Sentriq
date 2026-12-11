@@ -47,7 +47,7 @@ class AnalyticsService:
     def _apply_tenant_isolation(cls, stmt, user: Optional[User]):
         """Ensure tenant isolation on queries involving Project."""
         settings = get_settings()
-        if settings.AUTH_ENABLED:
+        if settings.is_production or settings.AUTH_ENABLED:
             if not user:
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,

@@ -34,7 +34,11 @@ from app.services.account_service import AdminAccountService
 from app.services.email_service import EmailService, generate_auth_token, hash_auth_token
 from app.security.hasher import hash_password, verify_password, needs_rehash, dummy_verify
 from app.security.limiter import is_account_locked
-from app.security.session import generate_session_token, hash_session_token
+from app.security.session import (
+    generate_session_token,
+    hash_session_token,
+    validate_session_token_format,
+)
 from app.security.csrf import generate_session_csrf_token
 from app.security.oauth import (
     generate_oauth_state,
@@ -56,10 +60,13 @@ from app.security.rate_limiter import (
     check_login_rate_limit,
     on_login_failure,
     on_login_success,
+    check_registration_rate_limit,
+    record_registration_attempt,
 )
 
 logger = logging.getLogger("sentriq.api.auth")
 settings = get_settings()
+_initial_settings = settings
 
 
 def require_auth_enabled() -> None:
@@ -122,6 +129,20 @@ async def register_user(
     """Register a new user account with Argon2id password hashing and automatic session establishment."""
     client_ip = get_verified_client_ip(request)
 
+    is_allowed, rate_err, retry_after = await check_registration_rate_limit(
+        db=db,
+        ip_address=client_ip,
+    )
+    if not is_allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=rate_err or "Too many registration attempts. Please try again later.",
+            headers={"Retry-After": str(retry_after or 60)},
+        )
+
+    await record_registration_attempt(db=db, ip_address=client_ip, email=payload.email)
+    await db.commit()
+
     # 1. Check if email already exists
     existing = await db.scalar(select(User).where(User.email == payload.email))
     if existing:
@@ -132,29 +153,44 @@ async def register_user(
         )
 
     # 2. Hash password with Argon2id (never accept or trust is_superuser from input)
+    active_settings = settings if settings is not _initial_settings else get_settings()
+    is_dev_environment = str(active_settings.ENVIRONMENT).strip().lower() == "development"
+
     hashed_pwd = hash_password(payload.password)
     user = User(
         email=payload.email,
         hashed_password=hashed_pwd,
         full_name=payload.full_name,
         is_active=True,
-        is_verified=False,
+        is_verified=is_dev_environment,
         is_superuser=False,
     )
     db.add(user)
     await db.flush()
 
-    # Automatically dispatch initial verification email token
-    raw_verify_token = generate_auth_token()
-    verify_token_hash = hash_auth_token(raw_verify_token)
-    verify_record = EmailVerificationToken(
-        user_id=user.id,
-        token_hash=verify_token_hash,
-        expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
-    )
-    db.add(verify_record)
-    await db.flush()
-    await EmailService.send_verification_email(user.email, raw_verify_token)
+    email_sent = False
+    verification_warning: Optional[str] = None
+    if is_dev_environment:
+        logger.info("Development environment: auto-verified newly registered account %s.", user.id)
+    else:
+        # Dispatch initial verification email token when not in development mode
+        raw_verify_token = generate_auth_token()
+        verify_token_hash = hash_auth_token(raw_verify_token)
+        verify_record = EmailVerificationToken(
+            user_id=user.id,
+            token_hash=verify_token_hash,
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+        )
+        db.add(verify_record)
+        await db.flush()
+        email_sent = await EmailService.send_verification_email(user.email, raw_verify_token)
+        if not email_sent:
+            await db.delete(verify_record)
+            verification_warning = (
+                "Account created, but the verification email could not be delivered right now. "
+                "Please request a new verification email shortly."
+            )
+            logger.warning("Initial verification email delivery failed for user %s", user.id)
 
     # 3. Create initial authenticated session
     raw_token = generate_session_token()
@@ -183,6 +219,8 @@ async def register_user(
         is_superuser=user.is_superuser,
         created_at=user.created_at,
         csrf_token=csrf_token,
+        verification_email_sent=email_sent,
+        verification_delivery_warning=verification_warning,
     )
 
 
@@ -517,7 +555,15 @@ async def request_email_verification(
     )
     db.add(token_record)
     await db.flush()
-    await EmailService.send_verification_email(target_user.email, raw_token)
+    email_sent = await EmailService.send_verification_email(target_user.email, raw_token)
+    if not email_sent:
+        await db.delete(token_record)
+        await db.commit()
+        logger.error("Failed to deliver verification email for user %s", target_user.id)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to send verification email at this time. Please try again later.",
+        )
 
     return AuthMessageResponse(
         message="Verification email sent. Please check your inbox to verify your account."
@@ -726,7 +772,7 @@ async def github_oauth_callback(
     # 6. Check if caller already has an active authenticated session (for explicit linking)
     authenticated_user: Optional[User] = None
     prior_cookie = request.cookies.get(settings.SESSION_COOKIE_NAME)
-    if prior_cookie:
+    if prior_cookie and validate_session_token_format(prior_cookie):
         prior_hash = hash_session_token(prior_cookie)
         prior_session = await db.scalar(
             select(UserSession).where(
@@ -735,10 +781,21 @@ async def github_oauth_callback(
                 UserSession.expires_at > datetime.now(timezone.utc),
             )
         )
+        epoch_dt = settings.session_epoch_dt
+        if prior_session and epoch_dt:
+            sess_created = (
+                prior_session.created_at
+                if prior_session.created_at.tzinfo
+                else prior_session.created_at.replace(tzinfo=timezone.utc)
+            )
+            if sess_created < epoch_dt:
+                prior_session = None
         if prior_session:
-            authenticated_user = await db.scalar(
+            candidate_auth_user = await db.scalar(
                 select(User).where(User.id == prior_session.user_id, User.is_active.is_(True))
             )
+            if candidate_auth_user and not is_account_locked(candidate_auth_user.locked_until):
+                authenticated_user = candidate_auth_user
 
     # 7. Check existing user and OAuth link
     existing_oauth = await db.scalar(
@@ -766,6 +823,8 @@ async def github_oauth_callback(
         user = await db.scalar(select(User).where(User.id == existing_oauth.user_id))
         if not user or not user.is_active:
             return _make_error_redirect("account_deactivated")
+        if is_account_locked(user.locked_until):
+            return _make_error_redirect("account_locked")
     elif authenticated_user:
         # Explicit authenticated linking by the logged-in user
         user = authenticated_user

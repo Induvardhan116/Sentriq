@@ -631,4 +631,145 @@ def test_compute_finding_fingerprint_normalization():
     assert fp1 != fp4, "Different rules must produce different fingerprints"
 
 
+@pytest.mark.asyncio
+async def test_delete_project_with_findings_without_audit_history(async_client: AsyncClient):
+    """Projects whose findings have no status-event audit history can be safely deleted."""
+    import asyncio
+    from sqlalchemy import select
+    from app.database.session import AsyncSessionLocal
+    from app.models.finding import Finding
+    from app.models.scan import Scan
+    from app.models.project import Project
+
+    proj_resp = await async_client.post(
+        "/api/projects",
+        json={
+            "name": "Deletable Clean Project",
+            "target_url": "https://clean-delete.example.com",
+            "authorization_confirmed": True,
+        },
+    )
+    assert proj_resp.status_code == 201
+    proj_id = proj_resp.json()["id"]
+
+    mock_result = {
+        "success": True,
+        "target_url": "https://clean-delete.example.com/",
+        "overall_score": 80,
+        "score_grade": "Good",
+        "findings": [
+            {
+                "source": "web",
+                "category": "security_headers",
+                "title": "Missing Referrer-Policy Header",
+                "description": "Referrer-Policy missing.",
+                "severity": "low",
+                "confidence": 1.0,
+                "risk_score": 35,
+                "remediation": "Add Referrer-Policy.",
+                "cwe": "CWE-200",
+                "endpoint": "https://clean-delete.example.com/",
+                "status": "open",
+            }
+        ],
+        "counts": {"critical": 0, "high": 0, "medium": 0, "low": 1, "informational": 0},
+        "error": None,
+    }
+
+    with patch("app.scanners.web.scanner.WebsiteScanner.scan", return_value=mock_result):
+        scan_resp = await async_client.post(f"/api/projects/{proj_id}/scans")
+        assert scan_resp.status_code == 202
+        scan_id = scan_resp.json()["id"]
+        await asyncio.sleep(0.1)
+
+    pre_findings = await async_client.get(f"/api/scans/{scan_id}/findings")
+    assert pre_findings.status_code == 200
+    assert len(pre_findings.json()) == 1
+
+    del_resp = await async_client.delete(f"/api/projects/{proj_id}")
+    assert del_resp.status_code == 200
+    assert "deleted successfully" in del_resp.json()["message"]
+
+    async with AsyncSessionLocal() as session:
+        assert await session.scalar(select(Project).where(Project.id == proj_id)) is None
+        assert await session.scalar(select(Scan).where(Scan.id == scan_id)) is None
+        assert await session.scalar(select(Finding).where(Finding.scan_id == scan_id)) is None
+
+
+@pytest.mark.asyncio
+async def test_delete_project_with_finding_audit_history_blocked(async_client: AsyncClient):
+    """Projects with finding status-event audit history must reject deletion with 409 and preserve history."""
+    import asyncio
+    from sqlalchemy import select
+    from app.database.session import AsyncSessionLocal
+    from app.models.finding import Finding
+    from app.models.finding_status_event import FindingStatusEvent
+    from app.models.scan import Scan
+    from app.models.project import Project
+
+    proj_resp = await async_client.post(
+        "/api/projects",
+        json={
+            "name": "Audited Protected Project",
+            "target_url": "https://audited-delete.example.com",
+            "authorization_confirmed": True,
+        },
+    )
+    assert proj_resp.status_code == 201
+    proj_id = proj_resp.json()["id"]
+
+    mock_result = {
+        "success": True,
+        "target_url": "https://audited-delete.example.com/",
+        "overall_score": 70,
+        "score_grade": "Fair",
+        "findings": [
+            {
+                "source": "web",
+                "category": "security_headers",
+                "title": "Missing Content-Security-Policy",
+                "description": "CSP header missing.",
+                "severity": "medium",
+                "confidence": 1.0,
+                "risk_score": 55,
+                "remediation": "Configure strict CSP.",
+                "cwe": "CWE-693",
+                "endpoint": "https://audited-delete.example.com/",
+                "status": "open",
+            }
+        ],
+        "counts": {"critical": 0, "high": 0, "medium": 1, "low": 0, "informational": 0},
+        "error": None,
+    }
+
+    with patch("app.scanners.web.scanner.WebsiteScanner.scan", return_value=mock_result):
+        scan_resp = await async_client.post(f"/api/projects/{proj_id}/scans")
+        assert scan_resp.status_code == 202
+        scan_id = scan_resp.json()["id"]
+        await asyncio.sleep(0.1)
+
+    findings_resp = await async_client.get(f"/api/scans/{scan_id}/findings")
+    assert findings_resp.status_code == 200
+    finding_id = findings_resp.json()[0]["id"]
+
+    patch_resp = await async_client.patch(
+        f"/api/findings/{finding_id}",
+        json={"status": "in_progress", "justification": "Triaged by security team"},
+    )
+    assert patch_resp.status_code == 200
+
+    del_resp = await async_client.delete(f"/api/projects/{proj_id}")
+    assert del_resp.status_code == 409
+    assert "immutable security audit history" in del_resp.json()["detail"].lower()
+
+    async with AsyncSessionLocal() as session:
+        assert await session.scalar(select(Project).where(Project.id == proj_id)) is not None
+        assert await session.scalar(select(Scan).where(Scan.id == scan_id)) is not None
+        assert await session.scalar(select(Finding).where(Finding.id == finding_id)) is not None
+        assert (
+            await session.scalar(
+                select(FindingStatusEvent).where(FindingStatusEvent.finding_id == finding_id)
+            )
+            is not None
+        )
 

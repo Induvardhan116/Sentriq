@@ -68,3 +68,18 @@ frontend/.vite/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Local test artifacts and backups
+*.db.pre-test-backup
+*.sqlite.pre-test-backup
+.env.test
+.env.test.local
+
+# Python tooling
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+
+# Temporary files
+*.tmp
+*.bak

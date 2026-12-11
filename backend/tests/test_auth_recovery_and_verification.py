@@ -73,33 +73,26 @@ async def test_registration_defaults_to_unverified_and_dispatches_email(async_cl
 
 
 @pytest.mark.asyncio
-async def test_registration_auto_verifies_in_development_without_sending_email(async_client: AsyncClient, monkeypatch):
-    """In development, registration marks account verified automatically and allows full project/workspace access without email verification."""
+async def test_unverified_registered_user_immediate_access_without_artificial_verification(async_client: AsyncClient, monkeypatch):
+    """Newly registered users remain honestly is_verified=False yet gain immediate authenticated workspace/project access."""
     monkeypatch.setattr(get_settings(), "ENVIRONMENT", "development")
-    email = f"dev_autoverify_{uuid.uuid4().hex[:8]}@sentriq.io"
+    email = f"unverified_ok_{uuid.uuid4().hex[:8]}@sentriq.io"
     password = "SecurePassword123!"
 
     reg_resp = await async_client.post(
         "/api/auth/register",
-        json={"email": email, "password": password, "full_name": "Dev Auto User"},
+        json={"email": email, "password": password, "full_name": "Unverified Permitted User"},
         headers={"Origin": "http://localhost:5173"},
     )
     assert reg_resp.status_code == 201
     data = reg_resp.json()
     assert data["email"] == email
-    assert data["is_verified"] is True, "Development registrations must be automatically verified"
-    assert data["verification_email_sent"] is False
-    assert data["verification_delivery_warning"] is None
-    assert test_outbox.get_latest_token_for(email) is None
+    assert data["is_verified"] is False, "Users must remain honestly unverified until optional verification is completed"
 
     async with AsyncSessionLocal() as session:
         user = await session.scalar(select(User).where(User.email == email))
         assert user is not None
-        assert user.is_verified is True
-        token_record = await session.scalar(
-            select(EmailVerificationToken).where(EmailVerificationToken.user_id == user.id)
-        )
-        assert token_record is None
+        assert user.is_verified is False
 
     # Password validation and authentication remain strictly enforced
     bad_login = await async_client.post(
@@ -115,7 +108,7 @@ async def test_registration_auto_verifies_in_development_without_sending_email(a
         headers={"Origin": "http://localhost:5173"},
     )
     assert login_resp.status_code == 200
-    assert login_resp.json()["is_verified"] is True
+    assert login_resp.json()["is_verified"] is False
     cookie = login_resp.cookies.get(settings.SESSION_COOKIE_NAME)
     csrf = login_resp.json()["csrf_token"]
     cookies = {settings.SESSION_COOKIE_NAME: cookie}
@@ -138,10 +131,10 @@ async def test_registration_auto_verifies_in_development_without_sending_email(a
     )
     assert unauth_resp.status_code == 401
 
-    # Verified dev user can immediately create projects and access authenticated workspace features
+    # Unverified authenticated user can immediately create projects and access workspace features
     proj_resp = await async_client.post(
         "/api/projects",
-        json={"name": "Dev Verified Project", "target_url": "https://example.com", "authorization_confirmed": True},
+        json={"name": "Unverified Permitted Project", "target_url": "https://example.com", "authorization_confirmed": True},
         cookies=cookies,
         headers=headers,
     )
@@ -149,7 +142,7 @@ async def test_registration_auto_verifies_in_development_without_sending_email(a
 
     ws_create = await async_client.post(
         "/api/workspaces",
-        json={"name": "Dev Security Workspace"},
+        json={"name": "Unverified Security Workspace"},
         cookies=cookies,
         headers=headers,
     )

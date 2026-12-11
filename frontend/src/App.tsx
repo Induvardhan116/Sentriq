@@ -21,7 +21,6 @@ import { RegisterPage } from './components/RegisterPage';
 import { ForgotPasswordPage } from './components/ForgotPasswordPage';
 import { ResetPasswordPage } from './components/ResetPasswordPage';
 import { VerifyEmailPage } from './components/VerifyEmailPage';
-import { UnverifiedEmailBanner } from './components/UnverifiedEmailBanner';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { fetchSystemHealth, fetchProjects, isAuthStatusError } from './services/api';
 import { SystemHealth } from './types/system';
@@ -29,7 +28,7 @@ import { Project } from './types/project';
 import { AppRoute, parseRoute, navigate } from './utils/routing';
 
 const AppContent: React.FC = () => {
-  const { user, authStatus, isAuthenticated, isLoading } = useAuth();
+  const { authStatus, isAuthenticated, isLoading } = useAuth();
   const [health, setHealth] = useState<SystemHealth | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [latencyMs, setLatencyMs] = useState<number>(0);
@@ -245,10 +244,6 @@ const AppContent: React.FC = () => {
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((open) => !open)}
         />
-
-        {isAuthenticated && user && user.is_verified === false && (
-          <UnverifiedEmailBanner email={user.email} />
-        )}
 
         <main className="page-body">
           {route.view === 'error' ? (

@@ -24,13 +24,12 @@ def clean_outbox():
 
 
 # =====================================================================
-# 1. Verification Restriction Tests for Unverified Accounts
+# 1. Optional Verification: Immediate Access for Unverified Authenticated Users
 # =====================================================================
 
 @pytest.mark.asyncio
-async def test_unverified_user_cannot_create_project(async_client: AsyncClient, monkeypatch):
-    """In production, unverified users must be strictly blocked from creating projects with HTTP 403."""
-    monkeypatch.setattr(get_settings(), "ENVIRONMENT", "production")
+async def test_unverified_user_can_create_project(async_client: AsyncClient):
+    """Unverified authenticated users remain is_verified=False and are permitted to create projects."""
     email = f"unverified_proj_{uuid.uuid4().hex[:8]}@sentriq.io"
     reg_resp = await async_client.post(
         "/api/auth/register",
@@ -42,25 +41,24 @@ async def test_unverified_user_cannot_create_project(async_client: AsyncClient, 
     csrf_token = reg_resp.json()["csrf_token"]
     cookie = reg_resp.cookies.get(settings.SESSION_COOKIE_NAME)
 
-    # Attempt to create project directly via API
+    # Create project directly as an unverified authenticated user
     create_resp = await async_client.post(
         "/api/projects",
         json={
-            "name": "Forbidden Project",
-            "target_url": "https://forbidden.example.com",
+            "name": "Permitted Unverified Project",
+            "target_url": "https://permitted.example.com",
             "authorization_confirmed": True,
         },
         cookies={settings.SESSION_COOKIE_NAME: cookie},
         headers={"Origin": "http://localhost:5173", "X-CSRF-Token": csrf_token},
     )
-    assert create_resp.status_code == 403
-    assert "Email verification required" in create_resp.json()["detail"]
+    assert create_resp.status_code == 201
+    assert create_resp.json()["name"] == "Permitted Unverified Project"
 
 
 @pytest.mark.asyncio
-async def test_unverified_user_cannot_launch_scan(async_client: AsyncClient, monkeypatch):
-    """In production, unverified users must be strictly blocked from starting scans with HTTP 403."""
-    monkeypatch.setattr(get_settings(), "ENVIRONMENT", "production")
+async def test_unverified_user_can_launch_scan(async_client: AsyncClient):
+    """Unverified authenticated users can launch authorized scans on their owned projects."""
     email = f"unverified_scan_{uuid.uuid4().hex[:8]}@sentriq.io"
     reg_resp = await async_client.post(
         "/api/auth/register",
@@ -68,6 +66,7 @@ async def test_unverified_user_cannot_launch_scan(async_client: AsyncClient, mon
         headers={"Origin": "http://localhost:5173"},
     )
     assert reg_resp.status_code == 201
+    assert reg_resp.json()["is_verified"] is False
     user_id = reg_resp.json()["id"]
     csrf_token = reg_resp.json()["csrf_token"]
     cookie = reg_resp.cookies.get(settings.SESSION_COOKIE_NAME)
@@ -85,20 +84,18 @@ async def test_unverified_user_cannot_launch_scan(async_client: AsyncClient, mon
         session.add(proj)
         await session.commit()
 
-    # Attempt to trigger scan while unverified
+    # Trigger scan while unverified -> 202 Accepted
     scan_resp = await async_client.post(
         f"/api/projects/{proj_id}/scans",
         cookies={settings.SESSION_COOKIE_NAME: cookie},
         headers={"Origin": "http://localhost:5173", "X-CSRF-Token": csrf_token},
     )
-    assert scan_resp.status_code == 403
-    assert "Email verification required" in scan_resp.json()["detail"]
+    assert scan_resp.status_code == 202
 
 
 @pytest.mark.asyncio
-async def test_unverified_user_cannot_access_restricted_investigation_features(async_client: AsyncClient, monkeypatch):
-    """In production, unverified users must be blocked from updating findings, viewing history, or mutating projects."""
-    monkeypatch.setattr(get_settings(), "ENVIRONMENT", "production")
+async def test_unverified_user_can_access_investigation_features(async_client: AsyncClient):
+    """Unverified authenticated users can update findings, view history, update/delete projects, while auth & CSRF stay enforced."""
     email = f"unverified_inv_{uuid.uuid4().hex[:8]}@sentriq.io"
     reg_resp = await async_client.post(
         "/api/auth/register",
@@ -106,6 +103,7 @@ async def test_unverified_user_cannot_access_restricted_investigation_features(a
         headers={"Origin": "http://localhost:5173"},
     )
     assert reg_resp.status_code == 201
+    assert reg_resp.json()["is_verified"] is False
     user_id = reg_resp.json()["id"]
     csrf_token = reg_resp.json()["csrf_token"]
     cookie = reg_resp.cookies.get(settings.SESSION_COOKIE_NAME)
@@ -149,51 +147,66 @@ async def test_unverified_user_cannot_access_restricted_investigation_features(a
         session.add(finding)
         await session.commit()
 
-    # 1. Blocked from updating finding status
+    # 1. Updating finding status -> 200 OK
     patch_finding = await async_client.patch(
         f"/api/findings/{finding_id}",
         json={"status": "resolved", "justification": "Fixed in code"},
         cookies=cookies,
         headers=headers,
     )
-    assert patch_finding.status_code == 403
-    assert "Email verification required" in patch_finding.json()["detail"]
+    assert patch_finding.status_code == 200
+    assert patch_finding.json()["status"] == "resolved"
 
-    # 2. Blocked from viewing finding audit history
+    # 2. Viewing finding audit history -> 200 OK
     hist_resp = await async_client.get(
         f"/api/findings/{finding_id}/history",
         cookies=cookies,
     )
-    assert hist_resp.status_code == 403
-    assert "Email verification required" in hist_resp.json()["detail"]
+    assert hist_resp.status_code == 200
+    assert len(hist_resp.json()) >= 1
 
-    # 3. Blocked from updating project
+    # 3. Updating project -> 200 OK
     update_proj = await async_client.patch(
         f"/api/projects/{proj_id}",
         json={"name": "Renamed Project"},
         cookies=cookies,
         headers=headers,
     )
-    assert update_proj.status_code == 403
-    assert "Email verification required" in update_proj.json()["detail"]
+    assert update_proj.status_code == 200
+    assert update_proj.json()["name"] == "Renamed Project"
 
-    # 4. Blocked from deleting project
-    delete_proj = await async_client.delete(
+    # 4. Missing CSRF still strictly blocked -> 403
+    no_csrf_patch = await async_client.patch(
         f"/api/projects/{proj_id}",
+        json={"name": "Bypassed CSRF"},
+        cookies=cookies,
+        headers={"Origin": "http://localhost:5173"},
+    )
+    assert no_csrf_patch.status_code == 403
+
+    # 5. Clean non-audited project deletion while unverified -> 200 OK
+    clean_proj_resp = await async_client.post(
+        "/api/projects",
+        json={"name": "Deletable Unverified P", "target_url": "https://clean.example.com", "authorization_confirmed": True},
         cookies=cookies,
         headers=headers,
     )
-    assert delete_proj.status_code == 403
-    assert "Email verification required" in delete_proj.json()["detail"]
+    assert clean_proj_resp.status_code == 201
+    delete_proj = await async_client.delete(
+        f"/api/projects/{clean_proj_resp.json()['id']}",
+        cookies=cookies,
+        headers=headers,
+    )
+    assert delete_proj.status_code == 200
 
 
 # =====================================================================
-# 2. Verification Flow & Subsequent Access Activation
+# 2. Optional Email Verification Workflow Preserved
 # =====================================================================
 
 @pytest.mark.asyncio
-async def test_unverified_user_can_verify_and_gain_full_access(async_client: AsyncClient, monkeypatch):
-    """In production, after confirming verification, user becomes verified in database and gains access to all restricted operations."""
+async def test_optional_email_verification_still_works(async_client: AsyncClient, monkeypatch):
+    """Accounts have full access before verifying, and optional token confirmation still transitions is_verified=True."""
     import re
     from unittest.mock import patch
 
@@ -214,21 +227,30 @@ async def test_unverified_user_can_verify_and_gain_full_access(async_client: Asy
             headers={"Origin": "http://localhost:5173"},
         )
     assert reg_resp.status_code == 201
+    assert reg_resp.json()["is_verified"] is False
     csrf_token = reg_resp.json()["csrf_token"]
     cookie = reg_resp.cookies.get(settings.SESSION_COOKIE_NAME)
     headers = {"Origin": "http://localhost:5173", "X-CSRF-Token": csrf_token}
     cookies = {settings.SESSION_COOKIE_NAME: cookie}
 
-    # Step 1: User is unverified -> blocked from creating project
-    blocked_resp = await async_client.post(
+    # Step 1: Unverified user ALREADY can create project & trigger scan
+    allowed_resp = await async_client.post(
         "/api/projects",
-        json={"name": "Blocked Alpha", "target_url": "https://alpha.com", "authorization_confirmed": True},
+        json={"name": "Immediate Alpha", "target_url": "https://alpha.com", "authorization_confirmed": True},
         cookies=cookies,
         headers=headers,
     )
-    assert blocked_resp.status_code == 403
+    assert allowed_resp.status_code == 201
+    proj_id = allowed_resp.json()["id"]
 
-    # Step 2: Retrieve verification token from dispatched email payload and confirm verification
+    scan_resp = await async_client.post(
+        f"/api/projects/{proj_id}/scans",
+        cookies=cookies,
+        headers=headers,
+    )
+    assert scan_resp.status_code == 202
+
+    # Step 2: Optional email verification still succeeds when confirmed with valid token
     assert len(captured_links) == 1
     m = re.search(r"verify-email\?token=([A-Za-z0-9_-]+)", captured_links[0])
     assert m is not None
@@ -242,28 +264,9 @@ async def test_unverified_user_can_verify_and_gain_full_access(async_client: Asy
     assert confirm_resp.status_code == 200
     assert "verified successfully" in confirm_resp.json()["message"]
 
-    # Verify session profile reflects verified state
     me_resp = await async_client.get("/api/auth/me", cookies=cookies)
     assert me_resp.status_code == 200
     assert me_resp.json()["is_verified"] is True
-
-    # Step 3: Same user can now create project successfully!
-    allowed_resp = await async_client.post(
-        "/api/projects",
-        json={"name": "Activated Alpha", "target_url": "https://alpha.com", "authorization_confirmed": True},
-        cookies=cookies,
-        headers=headers,
-    )
-    assert allowed_resp.status_code == 201
-    proj_id = allowed_resp.json()["id"]
-
-    # Step 4: Same user can trigger scan
-    scan_resp = await async_client.post(
-        f"/api/projects/{proj_id}/scans",
-        cookies=cookies,
-        headers=headers,
-    )
-    assert scan_resp.status_code == 202
 
 
 # =====================================================================
@@ -413,10 +416,9 @@ async def test_auth_enabled_true_unauthenticated_requests_strictly_blocked(async
 
 
 @pytest.mark.asyncio
-async def test_auth_enabled_true_authenticated_unverified_requests_strictly_blocked(async_client: AsyncClient, monkeypatch):
-    """When AUTH_ENABLED=True in production, authenticated unverified users are strictly blocked with HTTP 403 on all protected endpoints."""
+async def test_auth_enabled_true_authenticated_unverified_requests_permitted_with_tenant_isolation(async_client: AsyncClient, monkeypatch):
+    """When AUTH_ENABLED=True in production, unverified authenticated users can use permitted features while tenant isolation and auth remain enforced."""
     monkeypatch.setattr(get_settings(), "ENVIRONMENT", "production")
-    # Register new user (defaults to is_verified=False in production)
     email = f"unverified_matrix_{uuid.uuid4().hex[:8]}@sentriq.io"
     reg = await async_client.post(
         "/api/auth/register",
@@ -424,67 +426,64 @@ async def test_auth_enabled_true_authenticated_unverified_requests_strictly_bloc
         headers={"Origin": "http://localhost:5173"},
     )
     assert reg.status_code == 201
+    assert reg.json()["is_verified"] is False
     user_id = reg.json()["id"]
     csrf = reg.json()["csrf_token"]
     cookie = reg.cookies.get(settings.SESSION_COOKIE_NAME)
     headers = {"Origin": "http://localhost:5173", "X-CSRF-Token": csrf}
     cookies = {settings.SESSION_COOKIE_NAME: cookie}
 
-    # Seed project, scan, and finding owned by this user
+    # Seed project, scan, and finding owned by this user, plus another tenant's project
     proj_id = str(uuid.uuid4())
     scan_id = str(uuid.uuid4())
     finding_id = str(uuid.uuid4())
+    other_proj_id = str(uuid.uuid4())
     async with AsyncSessionLocal() as session:
+        other_user = User(email=f"other_{uuid.uuid4().hex[:6]}@sentriq.io", is_active=True, is_verified=False)
+        session.add(other_user)
+        await session.flush()
         p = Project(id=proj_id, name="Unverified P", target_url="https://test.com", authorization_confirmed=True, owner_id=user_id)
+        p_other = Project(id=other_proj_id, name="Other P", target_url="https://other.com", authorization_confirmed=True, owner_id=other_user.id)
         s = Scan(id=scan_id, project_id=proj_id, target_url="https://test.com", status="completed")
         f = Finding(id=finding_id, scan_id=scan_id, title="Test F", description="D", category="web", severity="high", status="open", version=1)
-        session.add_all([p, s, f])
+        session.add_all([p, p_other, s, f])
         await session.commit()
 
-    # 1. Project creation -> 403
-    r1 = await async_client.post("/api/projects", json={"name": "Blocked", "target_url": "https://test.com", "authorization_confirmed": True}, cookies=cookies, headers=headers)
-    assert r1.status_code == 403
-    assert "Email verification required" in r1.json()["detail"]
+    # 1. Project creation -> 201
+    r1 = await async_client.post("/api/projects", json={"name": "Permitted", "target_url": "https://test.com", "authorization_confirmed": True}, cookies=cookies, headers=headers)
+    assert r1.status_code == 201
 
-    # 2. Scan trigger -> 403
+    # 2. Scan trigger -> 202
     r2 = await async_client.post(f"/api/projects/{proj_id}/scans", cookies=cookies, headers=headers)
-    assert r2.status_code == 403
-    assert "Email verification required" in r2.json()["detail"]
+    assert r2.status_code == 202
 
-    # 3. Project update -> 403
+    # 3. Project update -> 200
     r3 = await async_client.patch(f"/api/projects/{proj_id}", json={"name": "New"}, cookies=cookies, headers=headers)
-    assert r3.status_code == 403
-    assert "Email verification required" in r3.json()["detail"]
+    assert r3.status_code == 200
 
-    # 4. Project delete -> 403
-    r4 = await async_client.delete(f"/api/projects/{proj_id}", cookies=cookies, headers=headers)
-    assert r4.status_code == 403
-    assert "Email verification required" in r4.json()["detail"]
-
-    # 5. Project claim -> 403
-    r5 = await async_client.post(f"/api/projects/{proj_id}/claim", cookies=cookies, headers=headers)
-    assert r5.status_code == 403
-    assert "Email verification required" in r5.json()["detail"]
-
-    # 6. Finding status update -> 403
+    # 4. Finding status update -> 200
     r6 = await async_client.patch(f"/api/findings/{finding_id}", json={"status": "resolved", "justification": "Fixed"}, cookies=cookies, headers=headers)
-    assert r6.status_code == 403
-    assert "Email verification required" in r6.json()["detail"]
+    assert r6.status_code == 200
 
-    # 7. Finding audit history -> 403
+    # 5. Finding audit history -> 200
     r7 = await async_client.get(f"/api/findings/{finding_id}/history", cookies=cookies)
-    assert r7.status_code == 403
-    assert "Email verification required" in r7.json()["detail"]
+    assert r7.status_code == 200
+
+    # 6. Cross-tenant isolation remains strictly enforced -> 404 Not Found
+    cross_get = await async_client.get(f"/api/projects/{other_proj_id}", cookies=cookies)
+    assert cross_get.status_code == 404
+
+    # 7. Project delete on unverified clean project -> 200
+    r4 = await async_client.delete(f"/api/projects/{r1.json()['id']}", cookies=cookies, headers=headers)
+    assert r4.status_code == 200
 
 
 @pytest.mark.asyncio
-async def test_auth_enabled_false_authenticated_unverified_strictly_blocked(async_client: AsyncClient, monkeypatch):
-    """When AUTH_ENABLED=False, authenticated requests from explicitly unverified users still strictly receive HTTP 403."""
+async def test_auth_enabled_false_authenticated_unverified_requests_permitted(async_client: AsyncClient, monkeypatch):
+    """When AUTH_ENABLED=False in development, authenticated unverified users can use project and scan endpoints without 403 blockers."""
     from unittest.mock import patch
     from app.config import Settings
 
-    # Register an explicitly unverified user via production behavior first
-    monkeypatch.setattr(get_settings(), "ENVIRONMENT", "production")
     email = f"unverified_dev_{uuid.uuid4().hex[:8]}@sentriq.io"
     reg = await async_client.post(
         "/api/auth/register",
@@ -493,7 +492,6 @@ async def test_auth_enabled_false_authenticated_unverified_strictly_blocked(asyn
     )
     assert reg.status_code == 201
     assert reg.json()["is_verified"] is False
-    monkeypatch.setattr(get_settings(), "ENVIRONMENT", "development")
     user_id = reg.json()["id"]
     csrf = reg.json()["csrf_token"]
     cookie = reg.cookies.get(settings.SESSION_COOKIE_NAME)
@@ -516,34 +514,23 @@ async def test_auth_enabled_false_authenticated_unverified_strictly_blocked(asyn
          patch("app.api.projects.settings", dev_settings), \
          patch("app.services.finding_service.settings", dev_settings):
 
-        # Authenticated with unverified session -> MUST strictly return 403 Forbidden
-        r1 = await async_client.post("/api/projects", json={"name": "Dev Blocked", "target_url": "https://test.com", "authorization_confirmed": True}, cookies=cookies, headers=headers)
-        assert r1.status_code == 403
-        assert "Email verification required" in r1.json()["detail"]
+        r1 = await async_client.post("/api/projects", json={"name": "Dev Permitted", "target_url": "https://test.com", "authorization_confirmed": True}, cookies=cookies, headers=headers)
+        assert r1.status_code == 201
 
         r2 = await async_client.post(f"/api/projects/{proj_id}/scans", cookies=cookies, headers=headers)
-        assert r2.status_code == 403
-        assert "Email verification required" in r2.json()["detail"]
+        assert r2.status_code == 202
 
         r3 = await async_client.patch(f"/api/projects/{proj_id}", json={"name": "New"}, cookies=cookies, headers=headers)
-        assert r3.status_code == 403
-        assert "Email verification required" in r3.json()["detail"]
-
-        r4 = await async_client.delete(f"/api/projects/{proj_id}", cookies=cookies, headers=headers)
-        assert r4.status_code == 403
-        assert "Email verification required" in r4.json()["detail"]
-
-        r5 = await async_client.post(f"/api/projects/{proj_id}/claim", cookies=cookies, headers=headers)
-        assert r5.status_code == 403
-        assert "Email verification required" in r5.json()["detail"]
+        assert r3.status_code == 200
 
         r6 = await async_client.patch(f"/api/findings/{finding_id}", json={"status": "resolved", "justification": "Fixed"}, cookies=cookies, headers=headers)
-        assert r6.status_code == 403
-        assert "Email verification required" in r6.json()["detail"]
+        assert r6.status_code == 200
 
         r7 = await async_client.get(f"/api/findings/{finding_id}/history", cookies=cookies)
-        assert r7.status_code == 403
-        assert "Email verification required" in r7.json()["detail"]
+        assert r7.status_code == 200
+
+        r4 = await async_client.delete(f"/api/projects/{r1.json()['id']}", cookies=cookies, headers=headers)
+        assert r4.status_code == 200
 
 
 @pytest.mark.asyncio
@@ -624,8 +611,8 @@ async def test_auth_enabled_false_unauthenticated_dev_mode_behavior(async_client
 
 
 @pytest.mark.asyncio
-async def test_development_registration_auto_verifies_without_weakening_auth_or_csrf(async_client: AsyncClient, monkeypatch):
-    """When ENVIRONMENT=development, signup auto-verifies email for project/workspace usage without bypassing auth, password, or CSRF checks."""
+async def test_unverified_registration_grants_immediate_access_without_weakening_auth_or_csrf(async_client: AsyncClient, monkeypatch):
+    """Newly registered unverified accounts gain immediate project/workspace access without bypassing auth, password, or CSRF checks."""
     monkeypatch.setattr(get_settings(), "ENVIRONMENT", "development")
     email = f"dev_e2e_{uuid.uuid4().hex[:8]}@sentriq.io"
 
@@ -636,26 +623,24 @@ async def test_development_registration_auto_verifies_without_weakening_auth_or_
     )
     assert reg.status_code == 201
     reg_data = reg.json()
-    assert reg_data["is_verified"] is True
-    assert reg_data["verification_email_sent"] is False
-    assert test_outbox.get_latest_token_for(email) is None
+    assert reg_data["is_verified"] is False
 
     cookies = {settings.SESSION_COOKIE_NAME: reg.cookies.get(settings.SESSION_COOKIE_NAME)}
     headers = {"Origin": "http://localhost:5173", "X-CSRF-Token": reg_data["csrf_token"]}
 
-    # Authenticated project creation works immediately without email confirmation
+    # Authenticated project creation works immediately without email verification
     proj = await async_client.post(
         "/api/projects",
-        json={"name": "Dev Immediate Project", "target_url": "https://dev-immediate.example.com", "authorization_confirmed": True},
+        json={"name": "Immediate Unverified Project", "target_url": "https://immediate.example.com", "authorization_confirmed": True},
         cookies=cookies,
         headers=headers,
     )
     assert proj.status_code == 201
 
-    # Workspace creation works immediately without email confirmation
+    # Workspace creation works immediately without email verification
     ws = await async_client.post(
         "/api/workspaces",
-        json={"name": "Dev Immediate Workspace"},
+        json={"name": "Immediate Unverified Workspace"},
         cookies=cookies,
         headers=headers,
     )
@@ -664,7 +649,7 @@ async def test_development_registration_auto_verifies_without_weakening_auth_or_
     # CSRF check still blocks state mutation when token is missing
     bad_csrf = await async_client.post(
         "/api/projects",
-        json={"name": "Missing CSRF", "target_url": "https://dev-immediate.example.com", "authorization_confirmed": True},
+        json={"name": "Missing CSRF", "target_url": "https://immediate.example.com", "authorization_confirmed": True},
         cookies=cookies,
         headers={"Origin": "http://localhost:5173"},
     )

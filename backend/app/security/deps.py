@@ -194,64 +194,20 @@ async def require_verified_user(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> Optional[User]:
-    """Dependency that enforces email verification for protected operations.
+    """Dependency requiring an authenticated user (or local dev fallback when AUTH_ENABLED=False).
 
-    Security Guarantees:
-    - Production Environment: Development bypass is prohibited. If AUTH_ENABLED is False,
-      strictly raises HTTP 401 Unauthorized. If AUTH_ENABLED is True, requires authenticated
-      session and strictly verifies is_verified=True (HTTP 403 Forbidden if unverified).
-    - Development Environment: Allows local dev fallback (None) only if AUTH_ENABLED=False
-      and unauthenticated.
+    Email verification is optional and no longer blocks access to projects, scans, or workspace
+    features, while all production fail-closed, session, epoch, and active-account security
+    checks remain strictly enforced via get_authenticated_user_or_dev_mode().
     """
-    if settings.is_production:
-        if not settings.AUTH_ENABLED:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Authentication is currently disabled in production. Access to protected resources is denied.",
-                headers={"WWW-Authenticate": "Cookie"},
-            )
-        user, _ = await get_current_user_and_session(request=request, db=db)
-        if not user.is_verified:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Email verification required. Please verify your email address to access this feature.",
-            )
-        return user
-
-    # Non-production (development / test)
-    if settings.AUTH_ENABLED:
-        user, _ = await get_current_user_and_session(request=request, db=db)
-        if not user.is_verified:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Email verification required. Please verify your email address to access this feature.",
-            )
-        return user
-    else:
-        try:
-            user, _ = await get_current_user_and_session(request=request, db=db)
-            if not user.is_verified:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Email verification required. Please verify your email address to access this feature.",
-                )
-            return user
-        except HTTPException as e:
-            if e.status_code == status.HTTP_403_FORBIDDEN:
-                raise e
-            return None
+    return await get_authenticated_user_or_dev_mode(request=request, db=db)
 
 
 async def require_verified_user_strict(
     user_and_session: Tuple[User, UserSession] = Depends(get_current_user_and_session),
 ) -> User:
-    """Strict variant that unconditionally requires an authenticated and verified User."""
+    """Strict variant that unconditionally requires an active authenticated session (verification optional)."""
     user, _ = user_and_session
-    if not user.is_verified:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Email verification required. Please verify your email address to access this feature.",
-        )
     return user
 
 
